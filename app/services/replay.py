@@ -22,6 +22,7 @@ from app.domain.models import (
     BarSnapshot,
     DailyBar,
     DataWarning,
+    EntryRejection,
     IntradayBar,
     Instrument,
     MarketDataset,
@@ -126,6 +127,7 @@ def run_replay(
     book = PoolBook(params.pool_ttl_trading_days)
     alerts: dict[str, Alert] = {}
     rejections: Counter[str] = Counter()
+    latest_rejections: dict[str, EntryRejection] = {}
     missing_turnover: set[str] = set()
     last_day = calendar[-1]
     series = {instrument.symbol: instrument for instrument, _kind in included}
@@ -158,11 +160,15 @@ def run_replay(
             if status != LiquidityStatus.PASS:
                 if day == last_day:
                     rejections[status] += 1
+                    latest_rejections[symbol] = _liquidity_rejection(
+                        instrument, day, instrument.daily, bar_index, params, status
+                    )
                 continue
             evaluation = evaluate_observe_entry(instrument.daily, params, end=bar_index)
             if not evaluation.qualified or evaluation.stage_low is None:
                 if day == last_day and evaluation.failed:
                     rejections[evaluation.failed[0]] += 1
+                    latest_rejections[symbol] = _observe_rejection(instrument, day, evaluation)
                 continue
             _enter(
                 book,
@@ -231,6 +237,11 @@ def run_replay(
     for spell in book.spells:
         annotate_tenure(spell, as_of, calendar, params.pool_ttl_trading_days)
 
+    entered = {spell.symbol for spell in book.spells}
+    rejection_rows = sorted(
+        (item for item in latest_rejections.values() if item.symbol not in entered),
+        key=lambda item: item.symbol,
+    )
     pool = sorted(book.spells, key=lambda item: (item.entered_on, item.symbol), reverse=True)
     ordered_alerts = sorted(alerts.values(), key=lambda item: item.triggered_at, reverse=True)
     active = sum(1 for item in pool if item.status == "active")
@@ -246,6 +257,7 @@ def run_replay(
         suppressed_buy_alerts=sum(1 for item in ordered_alerts if item.alert_type == "buy_suppressed"),
         warnings=warnings,
         latest_day_rejections=dict(rejections),
+        rejections=rejection_rows,
         regime=regime_on(as_of),
         pool=pool,
         alerts=ordered_alerts,
@@ -352,6 +364,95 @@ def _buy_alert(
         market_snapshot=snapshot,
         param_snapshot=param_snapshot,
         regime_snapshot=regime,
+    )
+
+
+_REASON_SUMMARY = {
+    "turnover_below": "成交额均值低于门槛",
+    "missing_turnover": "成交额缺失，不能评估",
+    "short": "历史长度不够，无法计算成交额",
+    "recent_new_low": "近端仍在创新低",
+    "bottom_zone": "放量不在底部区间",
+    "bottom_day_volume": "底部区间成交量不足",
+    "volume_down_volume": "放量下跌的成交量不足",
+    "volume_down_not_yin": "下跌当日不是阴线",
+    "volume_down_not_new_low": "下跌当日没有创出新低",
+    "bias_divergence": "BIAS 没有背离",
+    "rsi_level": "RSI 没有低于低位阈值",
+    "rsi_rising": "RSI 没有较前一日抬升",
+    "insufficient_history": "历史长度不够",
+}
+
+
+def _summary(reasons: list[str]) -> str:
+    parts = [_REASON_SUMMARY.get(reason, reason) for reason in reasons]
+    return "；".join(parts) if parts else "未进入观察池"
+
+
+def _liquidity_rejection(
+    instrument: Instrument,
+    day: date,
+    bars: list[DailyBar],
+    end: int,
+    params: RuleParams,
+    status: str,
+) -> EntryRejection:
+    lookback = params.turnover_lookback
+    average: float | None = None
+    if end + 1 >= lookback and end < len(bars):
+        window = bars[end - lookback + 1 : end + 1]
+        if window and all(bar.amount is not None for bar in window):
+            average = sum(bar.amount or 0.0 for bar in window) / lookback
+    if status == LiquidityStatus.BELOW:
+        reasons = ["turnover_below"]
+    elif status == LiquidityStatus.MISSING:
+        reasons = ["missing_turnover"]
+    else:
+        reasons = [status]
+    return EntryRejection(
+        symbol=instrument.symbol,
+        name=instrument.name,
+        trade_date=day,
+        reasons=reasons,
+        summary=_summary(reasons),
+        detail={
+            "average_turnover": average,
+            "min_avg_turnover": params.min_avg_turnover,
+            "turnover_lookback": lookback,
+            "below_threshold": average is not None and average < params.min_avg_turnover,
+        },
+    )
+
+
+def _observe_rejection(instrument: Instrument, day: date, evaluation) -> EntryRejection:
+    reasons = list(evaluation.failed)
+    indicators = evaluation.indicators or {}
+    checks = indicators.get("checks") or {}
+    bottom_days = indicators.get("bottom_days") or []
+    return EntryRejection(
+        symbol=instrument.symbol,
+        name=instrument.name,
+        trade_date=day,
+        reasons=reasons,
+        summary=_summary(reasons),
+        detail={
+            "failed": reasons,
+            "checks": checks,
+            "stage_low": indicators.get("stage_low"),
+            "bottom_zone_limit": indicators.get("bottom_zone_limit"),
+            "bottom_zone_ratio": indicators.get("bottom_zone_ratio"),
+            "bottom_days": bottom_days,
+            "recent_new_low": indicators.get("recent_new_low"),
+            "recent_window": indicators.get("recent_window"),
+            "no_new_low_days": indicators.get("no_new_low_days"),
+            "new_low_lookback": indicators.get("new_low_lookback"),
+            "rsi": indicators.get("rsi"),
+            "rsi_prev": indicators.get("rsi_prev"),
+            "rsi_threshold": indicators.get("rsi_threshold"),
+            "volume_expanded_outside_zone": any(
+                bool(row.get("volume_ok")) and not bool(row.get("in_zone")) for row in bottom_days
+            ),
+        },
     )
 
 

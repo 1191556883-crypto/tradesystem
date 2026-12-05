@@ -62,6 +62,7 @@ class PoolBook:
             member.status = "exited_stage_low"
             member.exited_on = day
             member.exit_reason = "close_below_stage_low"
+            member.exit_close = close
         return member
 
     def exited_on_day(self, symbol: str, day: date) -> bool:

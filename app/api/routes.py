@@ -7,7 +7,7 @@ from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app import __version__
 from app.domain.indicators import rsi_wilder
@@ -15,6 +15,7 @@ from app.domain.models import (
     Alert,
     DailyBar,
     DataWarning,
+    EntryRejection,
     IntradayBar,
     PoolMember,
     RegimeSnapshot,
@@ -56,6 +57,11 @@ class PoolResponse(BaseModel):
 class AlertResponse(BaseModel):
     total: int
     alerts: list[Alert]
+
+
+class RejectionResponse(BaseModel):
+    total: int
+    rejections: list[EntryRejection]
 
 
 class RegimeResponse(BaseModel):
@@ -119,8 +125,21 @@ def get_params(request: Request) -> RuleParams:
 
 @router.put("/api/params", response_model=ParamsUpdateResponse, tags=["params"])
 def put_params(patch: RuleParamsPatch, request: Request) -> ParamsUpdateResponse:
-    """Replace any provided thresholds and recompute the pool and alerts."""
-    params, scan = _engine(request).update_params(patch)
+    """Replace any provided thresholds and recompute the pool and alerts.
+
+    A threshold that fails validation, including ``rsi_threshold <= 0`` and a
+    slow MA period that is not longer than the fast period, is a 422. The
+    stored parameters are left unchanged.
+    """
+    try:
+        params, scan = _engine(request).update_params(patch)
+    except ValidationError as exc:
+        raise _parameter_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"loc": ["body"], "msg": str(exc), "type": "value_error"}],
+        ) from exc
     return ParamsUpdateResponse(params=params, scan=scan)
 
 
@@ -136,6 +155,28 @@ def get_pool(
         count=len(members),
         members=members,
     )
+
+
+@router.get("/api/rejections", response_model=RejectionResponse, tags=["pool"])
+def get_rejections(
+    request: Request,
+    symbol: str | None = None,
+) -> RejectionResponse:
+    """Names judged on the last session that never entered the observe pool.
+
+    ``reasons`` and ``detail`` say which rule stopped entry. A name that
+    entered and later left is a pool row (``status=exited_stage_low``), not a
+    rejection. Optional ``symbol`` filters the list.
+    """
+    result = _require_scan(request)
+    rows = result.rejections
+    if symbol:
+        try:
+            wanted = canonical_symbol(symbol)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        rows = [item for item in rows if item.symbol == wanted]
+    return RejectionResponse(total=len(rows), rejections=rows)
 
 
 @router.get("/api/alerts", response_model=AlertResponse, tags=["alerts"])
@@ -290,6 +331,27 @@ def _chart_points(
 
 def _finite_bar(bar: DailyBar | IntradayBar) -> bool:
     return all(math.isfinite(value) for value in (bar.open, bar.high, bar.low, bar.close, bar.volume))
+
+
+def _parameter_error(exc: ValidationError) -> HTTPException:
+    """Turn a merged-parameter ValidationError into a JSON 422, not a 500."""
+    detail: list[dict[str, object]] = []
+    for err in exc.errors():
+        message = str(err.get("msg", "Invalid parameters"))
+        prefix = "Value error, "
+        if message.startswith(prefix):
+            message = message[len(prefix) :]
+        location = tuple(err.get("loc") or ())
+        detail.append(
+            {
+                "loc": ["body", *[str(part) for part in location]],
+                "msg": message,
+                "type": str(err.get("type", "value_error")),
+            }
+        )
+    if not detail:
+        detail.append({"loc": ["body"], "msg": "Invalid parameters", "type": "value_error"})
+    return HTTPException(status_code=422, detail=detail)
 
 
 def _require_scan(request: Request) -> ScanResult:
