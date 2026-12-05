@@ -22,6 +22,20 @@ The service listens on `http://127.0.0.1:8741`. Interactive docs are at `http://
 
 Sample mode scans once on startup. After that, `GET /api/pool` returns three active names from the synthetic book: `000001.SZ`, `300001.SZ` (ChiNext is allowed), and `512480.SH` (on the default tech-ETF list). The sample 上证综指 series and the equal-weight average are both 好, so each of those names also has one observe alert and one 15-minute buy alert. Extra rising names are in the book only to keep that average 好; they do not enter the pool. STAR, Beijing, ST, halted, illiquid, and off-list ETF names stay out.
 
+## Workbench
+
+纪律交易工作台 is the static desktop UI in `workbench/` (`index.html`, `styles.css`, `app.js`). There is no build step. It calls this API and never places an order. 复盘记录 stays in the browser (`localStorage` key `discipline-journal`); the service does not store the journal.
+
+Leave `python -m app` on `http://127.0.0.1:8741`, and in another terminal serve the folder:
+
+```bash
+python -m http.server 8765 --directory workbench
+```
+
+Open `http://127.0.0.1:8765`. The page fetches `http://127.0.0.1:8741` (`GET /api/health`, `/api/params`, `/api/pool?status=active`, `/api/alerts?type=all`, `/api/regime`, `/api/charts/{symbol}/daily`, `/api/charts/{symbol}/15m`, `PUT /api/params`, and `POST /api/scan`). CORS is already open.
+
+In sample mode the pool, alerts, regime, and charts are the synthetic book this process loads. The workbench does not invent prices. A 15-minute golden cross while the market is not 好 is `buy_suppressed`, with `blocked_by_market` and `block_label` `被市场条件拦住`. Saving parameters sends `PUT /api/params` and the backend recomputes.
+
 ## Configure the process
 
 | Variable | Default | Meaning |
@@ -175,6 +189,7 @@ app/domain/   indicators, universe, observe entry, pool, buy cross, regime
 app/data/     sample book, equal-weight proxy, AkShare provider
 app/services/ replay and the parameter store
 app/api/      HTTP routes
+workbench/    static desktop UI (index.html, styles.css, app.js)
 tests/        rule engine, pool, regime, replay, API, no-order check
 ```
 
