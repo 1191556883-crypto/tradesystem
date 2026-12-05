@@ -176,6 +176,9 @@ app/data/     sample book, equal-weight proxy, AkShare provider
 app/services/ replay and the parameter store
 app/api/      HTTP routes
 tests/        rule engine, pool, regime, replay, API, no-order check
+tests/acceptance/   official V1 acceptance cases (Markdown, HTML, PDF)
 ```
+
+Official V1 acceptance cases are in [tests/acceptance/v1-acceptance-cases.md](tests/acceptance/v1-acceptance-cases.md). The HTML and PDF beside that file are the original write-up. The Markdown is the copy to review on GitHub. It keeps those cases and adds the later lock that daily and 15-minute charts show RSI and volume as display only.
 
 `pytest` does not call the network. It drives the rule functions and the sample book.
