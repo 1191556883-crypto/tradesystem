@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 data/state.json
+data/taken_buys.json
 data/cache/
 *.egg-info/
 .DS_Store

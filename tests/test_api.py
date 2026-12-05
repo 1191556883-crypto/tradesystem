@@ -49,7 +49,7 @@ def test_health_scan_pool_alerts_and_param_recompute(tmp_path):
         assert scanned["pool_active"] == 4
         assert scanned["observe_alerts"] == 5
         assert scanned["buy_alerts"] == 3
-        assert scanned["suppressed_buy_alerts"] == 1
+        assert scanned["suppressed_buy_alerts"] == 2
         assert scanned["regime"]["risk_on"] is True
         assert scanned["regime"]["index"]["good"] is True
         assert scanned["regime"]["average_price"]["good"] is True
@@ -213,6 +213,7 @@ def test_api_keeps_a_pool_entry_and_marks_a_buy_blocked_by_a_weak_market(tmp_pat
         assert suppressed.json()["total"] >= 1
         row = suppressed.json()["alerts"][0]
         assert row["blocked_by_market"] is True
+        assert row["blocked_by_time"] is False
         assert row["block_reason"] == "market"
         assert row["block_label"] == "被市场条件拦住"
         assert row["market_snapshot"]["timeframe"] == "15m"
@@ -232,7 +233,7 @@ def test_sample_alerts_include_the_three_buys_and_one_market_block(tmp_path):
         assert scan.status_code == 200
         body = scan.json()
         assert body["buy_alerts"] == 3
-        assert body["suppressed_buy_alerts"] == 1
+        assert body["suppressed_buy_alerts"] == 2
         assert body["regime"]["risk_on"] is True
         assert body["regime"]["index"]["symbol"] == "000001.SH"
         assert body["regime"]["index"]["good"] is True
@@ -250,9 +251,13 @@ def test_sample_alerts_include_the_three_buys_and_one_market_block(tmp_path):
             assert item["regime_snapshot"]["average_price"]["good"] is True
 
         suppressed = client.get("/api/alerts", params={"type": "buy_suppressed"}).json()
-        assert suppressed["total"] == 1
-        blocked = suppressed["alerts"][0]
-        assert blocked["symbol"] == SUPPRESSED_BUY_SYMBOL
+        assert suppressed["total"] == 2
+        blocked = next(item for item in suppressed["alerts"] if item["symbol"] == SUPPRESSED_BUY_SYMBOL)
+        timed = next(item for item in suppressed["alerts"] if item["blocked_by_time"])
+        assert timed["symbol"] == "000001.SZ"
+        assert timed["block_reason"] == "time"
+        assert timed["block_label"] == "被时间条件拦住"
+        assert timed["blocked_by_market"] is False
         assert blocked["blocked_by_market"] is True
         assert blocked["block_reason"] == "market"
         assert blocked["block_label"] == "被市场条件拦住"

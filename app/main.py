@@ -47,8 +47,9 @@ def create_app(
         title="A-share Discipline Alerts",
         version=__version__,
         description=(
-            "Observe-pool and buy alerts for a personal A-share discipline system. "
-            "This service never places orders and does not talk to a broker."
+            "Observe-pool, buy, and next-day sell alerts for a personal A-share discipline system. "
+            "Buy prompts are limited to the afternoon window. This service never places orders "
+            "and does not talk to a broker."
         ),
         lifespan=lifespan,
     )

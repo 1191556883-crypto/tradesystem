@@ -5,12 +5,13 @@ pool, open alerts, and edit parameters. Symbols that should be excluded (STAR,
 Beijing, ST, suspended, illiquid, an ETF that is not on the allow-list) are
 included on purpose.
 
-The three happy-path names still print one 15-minute golden cross on the
-session after they enter, while both 上证综指 and the equal-weight average are
-好. A later session, still inside the 10-trading-day pool TTL, dips only the
-index below its MA. One name that is still in the pool crosses there and is
-kept as ``buy_suppressed``. The last session is 好 again, so the latest regime
-stays risk-on and the three buys are not flipped.
+The three happy-path names still produce one buy on the session after they
+enter, while both 上证综指 and the equal-weight average are 好. ``000001.SZ``
+crosses at 09:45 (kept as blocked by time) and is carried to 13:15. The other
+two cross at 13:15, inside the window. A later session, still inside the
+10-trading-day pool TTL, dips only the index below its MA. ``601318.SH``
+crosses there, inside the window, and is kept as blocked by the market. The
+last session is 好 again, so the latest regime stays risk-on.
 
 The same book also holds names that must not enter, and one name that enters
 and then leaves because its close breaks the stage low stored at entry.
@@ -18,12 +19,13 @@ and then leaves because its close breaks the stage low stored at entry.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, time
 
 from app.data.synthetic import (
     BuiltSeries,
     build_golden_cross_intraday,
     build_qualifying_daily,
+    build_split_session_intraday,
     build_trend_daily,
 )
 from app.domain.models import DailyBar, Instrument, MarketDataset, RuleParams
@@ -66,14 +68,36 @@ def build_sample_dataset() -> MarketDataset:
     dates = qualified.dates
     signal = qualified.signal_index
     happy_cross = dates[signal + _HAPPY_CROSS_OFFSET]
+    next_after_happy = dates[signal + _STAGE_BREAK_OFFSET]
     blocked_cross = dates[signal + _BLOCKED_CROSS_OFFSET]
     warmup = [dates[signal - 1], dates[signal]]
-    intraday = build_golden_cross_intraday(warmup_dates=warmup, cross_date=happy_cross, base_price=10.0)
-    # Flat through the 好 session, then one cross on the later soft index session.
+    # The session after the happy-path cross is above the jumped price so a
+    # recorded buy can show next-day floating profit. That flat session does
+    # not cross again.
+    next_price = 10.0 * 1.2 * 1.03
+    afternoon = build_golden_cross_intraday(
+        warmup_dates=warmup,
+        cross_date=happy_cross,
+        base_price=10.0,
+        jump_at=time(13, 15),
+        extra_dates=[next_after_happy],
+        extra_price=next_price,
+    )
+    morning = build_golden_cross_intraday(
+        warmup_dates=warmup,
+        cross_date=happy_cross,
+        base_price=10.0,
+        jump_at=time(9, 45),
+        extra_dates=[next_after_happy],
+        extra_price=next_price,
+    )
+    # Flat through the 好 session, then one cross inside the afternoon window
+    # on the later soft index session.
     blocked_intraday = build_golden_cross_intraday(
         warmup_dates=[dates[signal + _HAPPY_CROSS_OFFSET], dates[signal + _STAGE_BREAK_OFFSET]],
         cross_date=blocked_cross,
         base_price=10.0,
+        jump_at=time(13, 15),
     )
     flat_intraday = build_golden_cross_intraday(
         warmup_dates=warmup,
@@ -85,7 +109,10 @@ def build_sample_dataset() -> MarketDataset:
     def qualifying(symbol: str, name: str, **kwargs) -> Instrument:
         series = build_qualifying_daily(**kwargs) if kwargs else qualified
         daily = [bar.model_copy() for bar in series.bars]
-        return Instrument(symbol=symbol, name=name, daily=daily, intraday=[bar.model_copy() for bar in intraday])
+        # 000001.SZ crosses at 09:45 and is carried into the afternoon window.
+        # The other qualifying names cross on the 13:15 bar, inside the window.
+        path = morning if symbol == HAPPY_BUY_SYMBOLS[0] and not kwargs else afternoon
+        return Instrument(symbol=symbol, name=name, daily=daily, intraday=[bar.model_copy() for bar in path])
 
     # The qualifying names trend down, so a handful of them would pull the
     # equal-weight average out of 好 and hide the buy alerts. These extra
@@ -162,16 +189,17 @@ def build_sample_dataset() -> MarketDataset:
     duplicates = sorted({symbol for symbol in symbols if symbols.count(symbol) > 1})
     if duplicates:
         raise RuntimeError(f"Sample book has duplicate symbols: {duplicates}")
-    # The three names that can buy on the 好 session share one intraday path.
-    # Excluded names keep the same bars so tests can prove the filter, not the
-    # pattern, stopped them. 159001 and the weak names also carry the cross;
-    # they must still not buy because they never enter the pool.
-    # 601318.SH crosses only on the later soft index session. 000008.SZ has no
-    # cross; its daily close breaks the entry stage low and it leaves the pool.
+    # 000001.SZ crosses in the morning and is carried to 13:15. The other two
+    # happy-path names cross at 13:15. Excluded names keep that afternoon cross
+    # so tests can prove the filter, not the pattern, stopped them.
+    # 601318.SH crosses only on the later soft index session, inside the window.
+    # 000008.SZ has no cross; its daily close breaks the entry stage low.
+    index_bars = _index_with_soft_session(dates, signal + _BLOCKED_CROSS_OFFSET)
     return MarketDataset(
         instruments=instruments,
         index_symbol="000001.SH",
-        index_bars=_index_with_soft_session(dates, signal + _BLOCKED_CROSS_OFFSET),
+        index_bars=index_bars,
+        index_intraday=build_split_session_intraday(index_bars, lift=0.004),
         average_price=None,
         warnings=[],
     )

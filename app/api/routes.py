@@ -17,6 +17,7 @@ from app.domain.models import (
     DataWarning,
     EntryRejection,
     IntradayBar,
+    NextDayPnL,
     PoolMember,
     RegimeSnapshot,
     RuleParams,
@@ -24,7 +25,7 @@ from app.domain.models import (
     ScanResult,
 )
 from app.domain.symbols import canonical_symbol
-from app.safety import BUY_RULE_ID, OBSERVE_RULE_ID, ORDERS_ENABLED
+from app.safety import BUY_RULE_ID, OBSERVE_RULE_ID, ORDERS_ENABLED, SELL_RULE_ID
 from app.services.engine import AlertEngine
 
 router = APIRouter()
@@ -94,6 +95,23 @@ class ChartResponse(BaseModel):
     bars: list[ChartBar] = Field(default_factory=list)
 
 
+class TakenBuyRequest(BaseModel):
+    """Record that the user took a buy prompt. This does not submit an order."""
+
+    model_config = {"extra": "forbid"}
+
+    symbol: str
+    bought_at: datetime | None = None
+    price: float | None = Field(default=None, gt=0)
+    alert_id: str | None = None
+    snapshot: dict | None = None
+
+
+class TakenBuyListResponse(BaseModel):
+    count: int
+    positions: list[NextDayPnL]
+
+
 def _engine(request: Request) -> AlertEngine:
     return request.app.state.engine
 
@@ -110,11 +128,11 @@ def health(request: Request) -> HealthResponse:
         orders_enabled=ORDERS_ENABLED,
         regime_role="buy_gate",
         data_source=engine.provider.name,
-        rule_ids={"observe": OBSERVE_RULE_ID, "buy": BUY_RULE_ID},
+        rule_ids={"observe": OBSERVE_RULE_ID, "buy": BUY_RULE_ID, "sell": SELL_RULE_ID},
         last_scan_at=None if result is None else result.scanned_at.isoformat(timespec="seconds"),
         as_of=None if result is None or result.as_of is None else result.as_of.isoformat(),
         pool_active=0 if result is None else result.pool_active,
-        alert_count=0 if result is None else result.observe_alerts + result.buy_alerts,
+        alert_count=0 if result is None else result.observe_alerts + result.buy_alerts + result.sell_alerts,
     )
 
 
@@ -127,9 +145,9 @@ def get_params(request: Request) -> RuleParams:
 def put_params(patch: RuleParamsPatch, request: Request) -> ParamsUpdateResponse:
     """Replace any provided thresholds and recompute the pool and alerts.
 
-    A threshold that fails validation, including ``rsi_threshold <= 0`` and a
-    slow MA period that is not longer than the fast period, is a 422. The
-    stored parameters are left unchanged.
+    A threshold that fails validation, including ``rsi_threshold <= 0``, a
+    slow MA period that is not longer than the fast period, and an inverted
+    buy window, is a 422. The stored parameters are left unchanged.
     """
     try:
         params, scan = _engine(request).update_params(patch)
@@ -182,7 +200,7 @@ def get_rejections(
 @router.get("/api/alerts", response_model=AlertResponse, tags=["alerts"])
 def get_alerts(
     request: Request,
-    alert_type: Literal["all", "observe", "buy", "buy_suppressed"] = Query(default="all", alias="type"),
+    alert_type: Literal["all", "observe", "buy", "buy_suppressed", "sell"] = Query(default="all", alias="type"),
     symbol: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
@@ -195,6 +213,47 @@ def get_alerts(
         alerts = [item for item in alerts if item.symbol == symbol]
     window = alerts[offset : offset + limit]
     return AlertResponse(total=len(alerts), alerts=window)
+
+
+@router.get("/api/taken-buys", response_model=TakenBuyListResponse, tags=["taken-buys"])
+def get_taken_buys(request: Request) -> TakenBuyListResponse:
+    """Recorded buys and their next-session floating profit. Empty until the user records one."""
+    positions = _engine(request).list_positions()
+    return TakenBuyListResponse(count=len(positions), positions=positions)
+
+
+@router.post("/api/taken-buys", response_model=NextDayPnL, tags=["taken-buys"])
+def post_taken_buy(body: TakenBuyRequest, request: Request) -> NextDayPnL:
+    """Record that the user took a buy prompt.
+
+    Pass ``price``, or ``alert_id`` of a buy alert, or a ``snapshot`` with
+    ``close`` / ``trigger_bar.close``. ``bought_at`` defaults to the buy alert
+    time when ``alert_id`` is set. One open record is kept per symbol. This
+    does not submit an order.
+    """
+    try:
+        return _engine(request).record_taken_buy(
+            symbol=body.symbol,
+            bought_at=body.bought_at,
+            price=body.price,
+            alert_id=body.alert_id,
+            snapshot=body.snapshot,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.delete("/api/taken-buys/{symbol}", response_model=TakenBuyListResponse, tags=["taken-buys"])
+def delete_taken_buy(symbol: str, request: Request) -> TakenBuyListResponse:
+    """Clear the recorded buy for one symbol. The next-day sell alert goes with it."""
+    try:
+        removed = _engine(request).clear_taken_buy(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"No taken buy recorded for {symbol}")
+    positions = _engine(request).list_positions()
+    return TakenBuyListResponse(count=len(positions), positions=positions)
 
 
 @router.post("/api/scan", response_model=ScanResult, tags=["scan"])

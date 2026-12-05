@@ -104,11 +104,15 @@ class AkshareProvider:
         index_bars, index_warning = self._index_bars(ak, params.index_symbol, start, refresh)
         if index_warning:
             warnings.append(index_warning)
+        index_intraday, intraday_warning = self._index_intraday(ak, params.index_symbol)
+        if intraday_warning:
+            warnings.append(intraday_warning)
         average = self._average_series(ak, params, start, refresh, warnings)
         return MarketDataset(
             instruments=instruments,
             index_symbol=params.index_symbol,
             index_bars=index_bars,
+            index_intraday=index_intraday,
             average_price=average,
             warnings=warnings,
         )
@@ -232,6 +236,38 @@ class AkshareProvider:
                 symbol=symbol,
                 message=f"No index bars for {symbol}. The index leg is unavailable. Pool entry still runs. Buy alerts stay off.",
             )
+        return bars, None
+
+    def _index_intraday(self, ak: Any, symbol: str) -> tuple[list[IntradayBar], DataWarning | None]:
+        """15-minute bars for the 午后涨幅 index leg. A miss leaves that leg blank."""
+        path = self.settings.cache_dir / "intraday15" / f"index-{symbol}.json"
+        cached = _read_cache(path)
+        if cached is not None:
+            return [IntradayBar.model_validate(item) for item in cached], None
+        fn = getattr(ak, "index_zh_a_hist_min_em", None)
+        if fn is None:
+            return [], DataWarning(
+                code="missing_index_intraday",
+                symbol=symbol,
+                message=(
+                    f"AkShare has no 15-minute history helper for {symbol}. "
+                    "The 午后涨幅 index leg is left blank. Buy alerts are unchanged."
+                ),
+            )
+        try:
+            code, _exchange = split_symbol(symbol)
+            frame = self._call(fn, symbol=code, period="15")
+        except Exception as exc:  # noqa: BLE001 - the annotation is optional
+            return [], DataWarning(
+                code="missing_index_intraday",
+                symbol=symbol,
+                message=(
+                    f"15-minute index history failed for {symbol}: {exc}. "
+                    "The 午后涨幅 index leg is left blank. Buy alerts are unchanged."
+                ),
+            )
+        bars = rows_to_intraday(_records(frame))
+        _write_cache(path, bars)
         return bars, None
 
     def _average_series(

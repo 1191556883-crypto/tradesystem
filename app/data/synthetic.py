@@ -9,7 +9,7 @@ The third of those sessions closes exactly 10% above the stage low.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 
 from app.domain.calendar import session_bar_ends, weekday_dates
 from app.domain.models import DailyBar, IntradayBar
@@ -135,12 +135,21 @@ def build_golden_cross_intraday(
     cross_date: date,
     base_price: float = 10.0,
     jump: float = 1.2,
+    jump_at: time = time(13, 15),
+    extra_dates: list[date] | None = None,
+    extra_price: float | None = None,
 ) -> list[IntradayBar]:
-    """Flat 15-minute bars, then one bar that crosses MA5 above MA20.
+    """Flat 15-minute bars, then a jump that crosses MA5 above MA20.
+
+    The jump starts on the first bar whose end clock time is at or after
+    ``jump_at``. The default is 13:15, the first bar of the afternoon session,
+    so the cross sits inside the default 13:00–15:00 buy window. Pass an
+    earlier clock, such as 09:45, for a morning cross.
 
     Two warmup sessions (32 bars) are enough for a 20-bar average. A 5-day
     average expressed as 5 * 16 bars would not be ready, which is how tests
-    tell the periods apart.
+    tell the periods apart. ``extra_dates`` append flat sessions at
+    ``extra_price`` (default the jumped price) and do not themselves cross.
     """
     bars: list[IntradayBar] = []
     for day in warmup_dates:
@@ -148,11 +157,35 @@ def build_golden_cross_intraday(
             bars.append(_flat_bar(end, base_price))
     jumped = False
     for end in session_bar_ends(cross_date):
-        price = base_price * jump if not jumped else base_price * jump
-        if not jumped:
-            bars.append(_flat_bar(end, base_price * jump))
+        if end.time() >= jump_at:
             jumped = True
-        else:
+        price = base_price * jump if jumped else base_price
+        bars.append(_flat_bar(end, price))
+    if not jumped:
+        raise ValueError("jump_at is later than every 15-minute bar on the cross date")
+    tail = base_price * jump if extra_price is None else extra_price
+    for day in extra_dates or []:
+        for end in session_bar_ends(day):
+            bars.append(_flat_bar(end, tail))
+    return bars
+
+
+def build_split_session_intraday(
+    daily_bars: list[DailyBar],
+    *,
+    afternoon_from: time = time(13, 15),
+    lift: float = 0.0,
+) -> list[IntradayBar]:
+    """15-minute bars that sit on each day's close, with an optional afternoon lift.
+
+    Morning bars, through the bar before ``afternoon_from``, use that day's
+    close. Later bars use ``close * (1 + lift)``. The daily regime still reads
+    the daily bars; this series is for the 午后涨幅 annotation.
+    """
+    bars: list[IntradayBar] = []
+    for daily in daily_bars:
+        for end in session_bar_ends(daily.trade_date):
+            price = daily.close * (1.0 + lift) if end.time() >= afternoon_from else daily.close
             bars.append(_flat_bar(end, price))
     return bars
 

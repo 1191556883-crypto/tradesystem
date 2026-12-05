@@ -7,14 +7,22 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.domain.calendar import parse_clock
 from app.domain.symbols import canonical_index_symbol, canonical_symbol
 
 AveragePriceMode = Literal["equal_weight_proxy", "symbol"]
 PoolStatus = Literal["active", "expired", "exited_stage_low"]
-AlertType = Literal["observe", "buy", "buy_suppressed"]
+AlertType = Literal["observe", "buy", "buy_suppressed", "sell"]
+NextPriceSource = Literal["intraday_close", "daily_close"]
 
 # Shown on a golden cross that was not emitted because a market series was not 好.
 MARKET_BLOCK_LABEL = "被市场条件拦住"
+# Shown on a golden cross that fell outside the afternoon buy window.
+TIME_BLOCK_LABEL = "被时间条件拦住"
+RALLY_LABEL = "已大涨"
+RALLY_LABEL_QUIET = "未大涨"
+TAKEN_BUY_LABEL = "已按提示买入"
+NEXT_DAY_PNL_LABEL = "次日盈亏"
 
 
 def default_tech_etfs() -> list[str]:
@@ -108,6 +116,47 @@ class RuleParams(BaseModel):
         ge=2,
         description="Slow MA length in 15-minute bars. This is not 20 trading days.",
     )
+    buy_window_start: str = Field(
+        "13:00",
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description=(
+            "Inclusive start of the afternoon buy window, HH:MM. "
+            "A 15-minute bar is inside when its end clock time is >= this value and <= buy_window_end. "
+            "Default 13:00, so the 13:15 bar (the first bar of the afternoon session) is inside."
+        ),
+    )
+    buy_window_end: str = Field(
+        "15:00",
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description=(
+            "Inclusive end of the afternoon buy window, HH:MM. "
+            "Default 15:00, the A-share cash close, so the 15:00 bar is inside."
+        ),
+    )
+    afternoon_rally_threshold: float = Field(
+        0.01,
+        ge=0,
+        description=(
+            "Display-only 午后涨幅 threshold as a fraction of the morning close. "
+            "Default 0.01 (1%). The name is marked 已大涨 when its change is at or above this. "
+            "The flag never emits or suppresses a buy."
+        ),
+    )
+    afternoon_rally_baseline: str = Field(
+        "11:30",
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description=(
+            "Clock time of the morning-close bar used as the 午后涨幅 baseline. Default 11:30."
+        ),
+    )
+    sell_min_profit_ratio: float = Field(
+        0.0,
+        ge=0,
+        description=(
+            "A recorded buy emits a next-day sell alert only when floating profit / buy price "
+            "is strictly greater than this fraction. Default 0 means any positive profit."
+        ),
+    )
 
     index_symbol: str = Field(
         "000001.SH",
@@ -135,6 +184,9 @@ class RuleParams(BaseModel):
     def _check_relations(self) -> RuleParams:
         if self.buy_fast_period >= self.buy_slow_period:
             raise ValueError("buy_slow_period must be greater than buy_fast_period")
+        if parse_clock(self.buy_window_start) >= parse_clock(self.buy_window_end):
+            raise ValueError("buy_window_start must be earlier than buy_window_end")
+        parse_clock(self.afternoon_rally_baseline)
         if self.average_price_mode == "symbol" and not self.average_price_symbol:
             raise ValueError("average_price_symbol is required when average_price_mode is symbol")
         object.__setattr__(self, "tech_etfs", [canonical_symbol(item) for item in self.tech_etfs])
@@ -173,6 +225,11 @@ class RuleParamsPatch(BaseModel):
     pool_ttl_trading_days: int | None = Field(None, ge=1)
     buy_fast_period: int | None = Field(None, ge=1)
     buy_slow_period: int | None = Field(None, ge=2)
+    buy_window_start: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    buy_window_end: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    afternoon_rally_threshold: float | None = Field(None, ge=0)
+    afternoon_rally_baseline: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    sell_min_profit_ratio: float | None = Field(None, ge=0)
     index_symbol: str | None = None
     regime_ma_period: int | None = Field(None, ge=2)
     regime_require_ma_not_declining: bool | None = None
@@ -289,6 +346,33 @@ class MarketSnapshot(BaseModel):
     kline_context: list[BarSnapshot]
 
 
+class AfternoonRally(BaseModel):
+    """Display-only 午后涨幅. ``rallied`` is 已大涨 for the name and never gates a buy.
+
+    Both changes are measured from the morning close (``baseline_time``, default
+    11:30) to the trigger price. The index leg is 上证综指 ``000001.SH``. A leg
+    is null when that 15-minute baseline or trigger price is missing, or when
+    the trigger is still before the morning close.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: float
+    baseline_time: str
+    applicable: bool
+    symbol_baseline: float | None = None
+    symbol_price: float | None = None
+    symbol_change: float | None = None
+    index_symbol: str = "000001.SH"
+    index_baseline: float | None = None
+    index_price: float | None = None
+    index_change: float | None = None
+    symbol_rallied: bool | None = None
+    index_rallied: bool | None = None
+    rallied: bool | None = None
+    label: str | None = None
+
+
 class Alert(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -296,7 +380,8 @@ class Alert(BaseModel):
     rule_id: str
     alert_type: AlertType
     blocked_by_market: bool = False
-    block_reason: Literal["market"] | None = None
+    blocked_by_time: bool = False
+    block_reason: Literal["market", "time"] | None = None
     block_label: str | None = None
     symbol: str
     name: str
@@ -305,6 +390,7 @@ class Alert(BaseModel):
     market_snapshot: MarketSnapshot
     param_snapshot: dict[str, Any]
     regime_snapshot: RegimeSnapshot
+    afternoon_rally: AfternoonRally | None = None
 
 
 class PoolMember(BaseModel):
@@ -345,6 +431,7 @@ class MarketDataset(BaseModel):
     instruments: list[Instrument]
     index_symbol: str
     index_bars: list[DailyBar] = Field(default_factory=list)
+    index_intraday: list[IntradayBar] = Field(default_factory=list)
     average_price: AveragePriceSeries | None = None
     warnings: list[DataWarning] = Field(default_factory=list)
 
@@ -365,6 +452,45 @@ class EntryRejection(BaseModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class TakenBuy(BaseModel):
+    """A user note that they bought after a prompt. Recording one does not submit an order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str | None = None
+    bought_at: datetime
+    price: float = Field(gt=0)
+    alert_id: str | None = None
+    snapshot: dict[str, Any] | None = None
+    recorded_at: datetime
+
+
+class NextDayPnL(BaseModel):
+    """Recorded buy plus the next session's floating profit, when that session is in the book."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str | None = None
+    label: str = TAKEN_BUY_LABEL
+    bought_at: datetime
+    price: float
+    alert_id: str | None = None
+    recorded_at: datetime
+    next_trade_date: date | None = None
+    next_price: float | None = None
+    next_price_source: NextPriceSource | None = None
+    pnl: float | None = None
+    pnl_ratio: float | None = None
+    pnl_label: str = NEXT_DAY_PNL_LABEL
+    profitable: bool | None = Field(
+        None,
+        description="True when the next session's price is strictly above the recorded buy price.",
+    )
+    sell_alert_id: str | None = None
+
+
 class ScanResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -377,9 +503,11 @@ class ScanResult(BaseModel):
     observe_alerts: int
     buy_alerts: int
     suppressed_buy_alerts: int = 0
+    sell_alerts: int = 0
     warnings: list[DataWarning]
     latest_day_rejections: dict[str, int]
     rejections: list[EntryRejection] = Field(default_factory=list)
     regime: RegimeSnapshot | None = None
     pool: list[PoolMember]
     alerts: list[Alert]
+    positions: list[NextDayPnL] = Field(default_factory=list)

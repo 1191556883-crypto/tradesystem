@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 
 SESSION_CLOSE = time(15, 0)
+MORNING_CLOSE = time(11, 30)
 
 
 def weekday_dates(start: date, count: int) -> list[date]:
@@ -20,6 +21,26 @@ def weekday_dates(start: date, count: int) -> list[date]:
 def session_close(day: date) -> datetime:
     """Naive exchange-local close. A-share cash session ends at 15:00."""
     return datetime.combine(day, SESSION_CLOSE)
+
+
+def parse_clock(value: str) -> time:
+    """Parse an ``HH:MM`` clock time. Seconds are not accepted."""
+    text = value.strip()
+    if len(text) != 5 or text[2] != ":":
+        raise ValueError(f"Expected HH:MM, got {value!r}")
+    hour_text, minute_text = text.split(":")
+    if not (hour_text.isdigit() and minute_text.isdigit()):
+        raise ValueError(f"Expected HH:MM, got {value!r}")
+    hour, minute = int(hour_text), int(minute_text)
+    if hour > 23 or minute > 59:
+        raise ValueError(f"Expected HH:MM, got {value!r}")
+    return time(hour, minute)
+
+
+def clock_in_range(stamp: datetime, start: time, end: time) -> bool:
+    """True when the clock time of ``stamp`` sits inside ``[start, end]``, inclusive."""
+    current = stamp.time().replace(second=0, microsecond=0)
+    return start <= current <= end
 
 
 def session_bar_ends(day: date) -> list[datetime]:
