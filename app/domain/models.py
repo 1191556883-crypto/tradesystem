@@ -1,0 +1,352 @@
+"""Shared records for rules, market data, pool membership, and alerts."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.domain.symbols import canonical_index_symbol, canonical_symbol
+
+AveragePriceMode = Literal["equal_weight_proxy", "symbol"]
+PoolStatus = Literal["active", "expired", "exited_stage_low"]
+AlertType = Literal["observe", "buy"]
+
+
+def default_tech_etfs() -> list[str]:
+    """Liquid technology ETFs. The list is configuration, not a recommendation."""
+    return [
+        "512480.SH",  # 半导体
+        "512760.SH",  # 芯片ETF
+        "159995.SZ",  # 芯片ETF
+        "515000.SH",  # 科技ETF
+        "159819.SZ",  # 人工智能
+        "512720.SH",  # 计算机
+        "515880.SH",  # 通信
+        "159869.SZ",  # 游戏
+    ]
+
+
+class RuleParams(BaseModel):
+    """Every numeric threshold the V1 rules read. Nothing in the engine is fixed
+    except the shape of the rules themselves (which comparisons exist)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_avg_turnover: float = Field(
+        50_000_000,
+        ge=0,
+        description="Minimum average daily turnover (成交额, CNY) over turnover_lookback sessions.",
+    )
+    turnover_lookback: int = Field(20, ge=1, description="Sessions in the turnover average, including the evaluation day.")
+    tech_etfs: list[str] = Field(
+        default_factory=default_tech_etfs,
+        description="ETF symbols added on top of the filtered A-share universe. The same turnover filter applies.",
+    )
+
+    volume_multiplier: float = Field(
+        1.5,
+        gt=0,
+        description="A bar's volume must be at least this multiple of the prior volume_avg_lookback average.",
+    )
+    volume_avg_lookback: int = Field(
+        20,
+        ge=1,
+        description="Prior sessions used for average volume. The bar being tested is excluded.",
+    )
+    bottom_zone_ratio: float = Field(
+        0.10,
+        ge=0,
+        description="Inclusive ceiling above the stage low. 0.10 means close <= stage_low * 1.10.",
+    )
+    consecutive_bottom_days: int = Field(
+        3,
+        ge=1,
+        description="High-volume sessions that must follow the volume-down day while price is inside the bottom zone.",
+    )
+    new_low_lookback: int = Field(
+        20,
+        ge=1,
+        description="Shared lookback for the price new-low test, the stage low, and the BIAS new-low comparison.",
+    )
+    no_new_low_days: int = Field(
+        3,
+        ge=1,
+        description="Block entry when any of the last N sessions printed a fresh new low.",
+    )
+
+    rsi_period: int = Field(14, ge=2)
+    rsi_threshold: float = Field(
+        30,
+        ge=0,
+        le=100,
+        description="Entry-day RSI must be strictly below this value and higher than the previous session.",
+    )
+    bias_ma_period: int = Field(
+        20,
+        ge=2,
+        description="Moving-average length inside BIAS = (close - MA) / MA.",
+    )
+
+    pool_ttl_trading_days: int = Field(
+        10,
+        ge=1,
+        description="Inclusive trading sessions a symbol stays in the observe pool, unless the close breaks the stage low first.",
+    )
+
+    buy_fast_period: int = Field(
+        5,
+        ge=1,
+        description="Fast MA length in 15-minute bars. This is not 5 trading days.",
+    )
+    buy_slow_period: int = Field(
+        20,
+        ge=2,
+        description="Slow MA length in 15-minute bars. This is not 20 trading days.",
+    )
+
+    index_symbol: str = Field("000300.SH", description="Reference index. Default is CSI 300 (沪深300). Not a signal gate.")
+    regime_ma_period: int = Field(
+        20,
+        ge=2,
+        description="MA length for 偏多 on the index and the average price. Both must pass before a buy alert.",
+    )
+    average_price_mode: AveragePriceMode = Field(
+        "equal_weight_proxy",
+        description="equal_weight_proxy computes an equal-weight close from loaded A-shares. symbol fetches average_price_symbol instead.",
+    )
+    average_price_symbol: str | None = Field(
+        None,
+        description="Required when average_price_mode is symbol. Example: 000985.SH (CSI All Share, cap-weighted).",
+    )
+
+    @model_validator(mode="after")
+    def _check_relations(self) -> RuleParams:
+        if self.buy_fast_period >= self.buy_slow_period:
+            raise ValueError("buy_fast_period must be shorter than buy_slow_period")
+        if self.average_price_mode == "symbol" and not self.average_price_symbol:
+            raise ValueError("average_price_symbol is required when average_price_mode is symbol")
+        object.__setattr__(self, "tech_etfs", [canonical_symbol(item) for item in self.tech_etfs])
+        object.__setattr__(self, "index_symbol", canonical_index_symbol(self.index_symbol))
+        if self.average_price_symbol:
+            object.__setattr__(
+                self,
+                "average_price_symbol",
+                canonical_index_symbol(self.average_price_symbol),
+            )
+        return self
+
+    def with_updates(self, **changes: Any) -> RuleParams:
+        data = self.model_dump()
+        data.update(changes)
+        return RuleParams.model_validate(data)
+
+
+class RuleParamsPatch(BaseModel):
+    """Partial update. Omitted fields stay as they are. Sent values are revalidated."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_avg_turnover: float | None = Field(None, ge=0)
+    turnover_lookback: int | None = Field(None, ge=1)
+    tech_etfs: list[str] | None = None
+    volume_multiplier: float | None = Field(None, gt=0)
+    volume_avg_lookback: int | None = Field(None, ge=1)
+    bottom_zone_ratio: float | None = Field(None, ge=0)
+    consecutive_bottom_days: int | None = Field(None, ge=1)
+    new_low_lookback: int | None = Field(None, ge=1)
+    no_new_low_days: int | None = Field(None, ge=1)
+    rsi_period: int | None = Field(None, ge=2)
+    rsi_threshold: float | None = Field(None, ge=0, le=100)
+    bias_ma_period: int | None = Field(None, ge=2)
+    pool_ttl_trading_days: int | None = Field(None, ge=1)
+    buy_fast_period: int | None = Field(None, ge=1)
+    buy_slow_period: int | None = Field(None, ge=2)
+    index_symbol: str | None = None
+    regime_ma_period: int | None = Field(None, ge=2)
+    average_price_mode: AveragePriceMode | None = None
+    average_price_symbol: str | None = None
+
+    def changes(self) -> dict[str, Any]:
+        return self.model_dump(exclude_unset=True)
+
+
+class DailyBar(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trade_date: date
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    amount: float | None = None
+
+
+class IntradayBar(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    end_time: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0
+    amount: float | None = None
+
+
+class Instrument(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str
+    suspended: bool = False
+    daily: list[DailyBar] = Field(default_factory=list)
+    intraday: list[IntradayBar] = Field(default_factory=list)
+
+
+class DataWarning(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    message: str
+    symbol: str | None = None
+
+
+class RegimeLeg(BaseModel):
+    """One series. `good` is 偏多 for that series alone."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["index", "average_price"]
+    source: str
+    symbol: str | None = None
+    detail: str
+    status: Literal["ok", "unavailable"]
+    as_of: date | None = None
+    close: float | None = None
+    ma: float | None = None
+    ma_prev: float | None = None
+    ma_period: int
+    good: bool | None = None
+    sample_size: int | None = None
+
+
+class RegimeSnapshot(BaseModel):
+    """Both series at one session.
+
+    ``risk_on`` is true only when each series is 偏多. Pool entry ignores it.
+    Buy alerts require it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: RegimeLeg
+    average_price: RegimeLeg
+    risk_on: bool = False
+
+    @model_validator(mode="after")
+    def _set_risk_on(self) -> RegimeSnapshot:
+        object.__setattr__(
+            self,
+            "risk_on",
+            self.index.good is True and self.average_price.good is True,
+        )
+        return self
+
+
+class BarSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trade_date: date | None = None
+    end_time: datetime | None = None
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    amount: float | None = None
+
+
+class MarketSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    timeframe: Literal["1d", "15m"]
+    trigger_bar: BarSnapshot
+    indicators: dict[str, Any]
+    kline_context: list[BarSnapshot]
+
+
+class Alert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    rule_id: str
+    alert_type: AlertType
+    symbol: str
+    name: str
+    triggered_at: datetime
+    trade_date: date
+    market_snapshot: MarketSnapshot
+    param_snapshot: dict[str, Any]
+    regime_snapshot: RegimeSnapshot
+
+
+class PoolMember(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str
+    status: PoolStatus
+    rule_id: str
+    entered_on: date
+    last_active_on: date | None = None
+    exited_on: date | None = None
+    exit_reason: str | None = None
+    stage_low: float
+    entry_close: float
+    trading_days_in_pool: int = 0
+    trading_days_remaining: int = 0
+    market_snapshot: MarketSnapshot
+    param_snapshot: dict[str, Any]
+    regime_snapshot: RegimeSnapshot
+    entry_alert_id: str
+
+
+class AveragePriceSeries(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    detail: str
+    symbol: str | None = None
+    bars: list[DailyBar] = Field(default_factory=list)
+    sample_size_by_date: dict[str, int] = Field(default_factory=dict)
+
+
+class MarketDataset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instruments: list[Instrument]
+    index_symbol: str
+    index_bars: list[DailyBar] = Field(default_factory=list)
+    average_price: AveragePriceSeries | None = None
+    warnings: list[DataWarning] = Field(default_factory=list)
+
+
+class ScanResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scanned_at: datetime
+    data_source: str
+    status: Literal["ok", "degraded"]
+    as_of: date | None = None
+    universe_size: int
+    pool_active: int
+    observe_alerts: int
+    buy_alerts: int
+    warnings: list[DataWarning]
+    latest_day_rejections: dict[str, int]
+    regime: RegimeSnapshot | None = None
+    pool: list[PoolMember]
+    alerts: list[Alert]
