@@ -34,7 +34,7 @@ def _scan(dataset: MarketDataset, params: RuleParams | None = None):
     return run_replay(dataset, params, data_source="memory")
 
 
-def _dataset(instruments, dates, *, index_drift=0.002, average=None, index_symbol="000300.SH"):
+def _dataset(instruments, dates, *, index_drift=0.002, average=None, index_symbol="000001.SH"):
     if average is None:
         average = _average(dates, drift=0.003, detail="test uptrend")
     return MarketDataset(
@@ -111,6 +111,8 @@ def _assert_regime_fields(regime, *, index_good: bool, average_good: bool):
     assert regime.index.good is index_good
     assert regime.average_price.good is average_good
     assert regime.risk_on is (index_good and average_good)
+    assert regime.index.symbol == "000001.SH"
+    assert regime.index.symbol != "000300.SH"
     assert regime.index.close is not None and regime.index.ma is not None and regime.index.ma_prev is not None
     assert regime.average_price.close is not None and regime.average_price.ma is not None
     assert regime.average_price.ma_prev is not None
@@ -133,6 +135,16 @@ def test_weak_market_still_enters_the_pool_but_blocks_the_buy():
     assert observes
     _assert_regime_fields(observes[0].regime_snapshot, index_good=False, average_good=False)
     assert result.buy_alerts == 0
+    suppressed = [alert for alert in result.alerts if alert.alert_type == "buy_suppressed"]
+    assert suppressed
+    assert result.suppressed_buy_alerts == len(suppressed)
+    blocked = suppressed[0]
+    assert blocked.blocked_by_market is True
+    assert blocked.block_reason == "market"
+    assert blocked.block_label == "被市场条件拦住"
+    assert blocked.market_snapshot.timeframe == "15m"
+    assert blocked.market_snapshot.indicators["blocked_by_market"] is True
+    _assert_regime_fields(blocked.regime_snapshot, index_good=False, average_good=False)
 
 
 def test_one_series_risk_on_does_not_emit_a_buy_alert():
@@ -149,6 +161,10 @@ def test_one_series_risk_on_does_not_emit_a_buy_alert():
     assert index_only.buy_alerts == 0
     observe = next(alert for alert in index_only.alerts if alert.alert_type == "observe")
     _assert_regime_fields(observe.regime_snapshot, index_good=True, average_good=False)
+    blocked = next(alert for alert in index_only.alerts if alert.alert_type == "buy_suppressed")
+    assert blocked.blocked_by_market is True
+    assert blocked.block_label == "被市场条件拦住"
+    _assert_regime_fields(blocked.regime_snapshot, index_good=True, average_good=False)
 
     average_only = _scan(
         _dataset(
@@ -162,6 +178,9 @@ def test_one_series_risk_on_does_not_emit_a_buy_alert():
     assert average_only.buy_alerts == 0
     observe = next(alert for alert in average_only.alerts if alert.alert_type == "observe")
     _assert_regime_fields(observe.regime_snapshot, index_good=False, average_good=True)
+    blocked = next(alert for alert in average_only.alerts if alert.alert_type == "buy_suppressed")
+    assert blocked.blocked_by_market is True
+    _assert_regime_fields(blocked.regime_snapshot, index_good=False, average_good=True)
 
 
 def test_both_series_risk_on_emits_a_buy_alert_with_the_snapshot():
@@ -177,6 +196,9 @@ def test_both_series_risk_on_emits_a_buy_alert_with_the_snapshot():
     assert any(item.status == "active" for item in result.pool)
     buys = [alert for alert in result.alerts if alert.alert_type == "buy"]
     assert len(buys) == 1
+    assert result.suppressed_buy_alerts == 0
+    assert buys[0].blocked_by_market is False
+    assert buys[0].block_reason is None
     _assert_regime_fields(buys[0].regime_snapshot, index_good=True, average_good=True)
     assert buys[0].market_snapshot.timeframe == "15m"
     assert buys[0].market_snapshot.indicators["fast_period"] == 5

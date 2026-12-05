@@ -224,13 +224,13 @@ class AkshareProvider:
             return [], DataWarning(
                 code="missing_index",
                 symbol=symbol,
-                message=f"Index history failed for {symbol}: {exc}. Regime index is unavailable; signals are not blocked.",
+                message=f"Index history failed for {symbol}: {exc}. The index leg is unavailable. Pool entry still runs. Buy alerts stay off.",
             )
         if not bars:
             return [], DataWarning(
                 code="missing_index",
                 symbol=symbol,
-                message=f"No index bars for {symbol}. Regime index is unavailable; signals are not blocked.",
+                message=f"No index bars for {symbol}. The index leg is unavailable. Pool entry still runs. Buy alerts stay off.",
             )
         return bars, None
 
@@ -277,6 +277,7 @@ class AkshareProvider:
             bars = [DailyBar.model_validate(item) for item in cached]
             return [bar for bar in bars if bar.trade_date >= start]
         code, _exchange = split_symbol(symbol)
+        # Index endpoint. 000001 here is 上证综指, not the stock 000001.SZ.
         frame = self._call(ak.index_zh_hist_em, symbol=code, period="daily")
         bars = [bar for bar in rows_to_daily(_records(frame)) if bar.trade_date >= start]
         _write_cache(self.settings.cache_dir / "index" / f"{symbol}.json", bars)

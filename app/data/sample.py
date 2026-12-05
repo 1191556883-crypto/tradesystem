@@ -46,8 +46,8 @@ def build_sample_dataset() -> MarketDataset:
         return Instrument(symbol=symbol, name=name, daily=daily, intraday=[bar.model_copy() for bar in intraday])
 
     # The qualifying names trend down, so a handful of them would pull the
-    # equal-weight average out of 偏多 and hide the buy alerts. These extra
-    # rising A-shares keep the sample average 偏多. They do not enter the pool.
+    # equal-weight average out of 好 and hide the buy alerts. These extra
+    # rising A-shares keep the sample average 好. They do not enter the pool.
     background = [
         Instrument(
             symbol=symbol,
@@ -97,7 +97,7 @@ def build_sample_dataset() -> MarketDataset:
     # because they never enter the pool.
     return MarketDataset(
         instruments=instruments,
-        index_symbol="000300.SH",
+        index_symbol="000001.SH",
         index_bars=build_trend_daily(dates, start_price=3500, drift=0.002),
         average_price=None,
         warnings=[],

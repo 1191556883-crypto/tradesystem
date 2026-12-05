@@ -2,7 +2,7 @@
 
 A small HTTP service that watches Shanghai and Shenzhen names and tells you when your own rules say **observe** or **buy**. It never places an order. There is no broker client, no exchange trading adapter, and no order route. Sell rules are out of scope for V1.
 
-沪深300 and the equal-weight A-share average are attached to every pool row and every alert that is emitted. They do not decide who enters the observe pool. A buy alert also requires both series to be 偏多 on that session.
+上证综指 (`000001.SH`) and the equal-weight A-share average are attached to every pool row, every alert, and every buy the market suppressed. They do not decide who enters the observe pool. A buy alert also requires both series to be 好 on that session. A 15-minute golden cross while either series is not 好 is kept, with `blocked_by_market`, so the workbench can show 被市场条件拦住.
 
 The default process loads a built-in synthetic book so it runs with no network and no credentials. Point `DATA_SOURCE` at AkShare when you want live bars.
 
@@ -20,7 +20,7 @@ python -m app
 
 The service listens on `http://127.0.0.1:8741`. Interactive docs are at `http://127.0.0.1:8741/docs`.
 
-Sample mode scans once on startup. After that, `GET /api/pool` returns three active names from the synthetic book: `000001.SZ`, `300001.SZ` (ChiNext is allowed), and `512480.SH` (on the default tech-ETF list). The sample index and the equal-weight average are both 偏多, so each of those names also has one observe alert and one 15-minute buy alert. Extra rising names are in the book only to keep that average 偏多; they do not enter the pool. STAR, Beijing, ST, halted, illiquid, and off-list ETF names stay out.
+Sample mode scans once on startup. After that, `GET /api/pool` returns three active names from the synthetic book: `000001.SZ`, `300001.SZ` (ChiNext is allowed), and `512480.SH` (on the default tech-ETF list). The sample 上证综指 series and the equal-weight average are both 好, so each of those names also has one observe alert and one 15-minute buy alert. Extra rising names are in the book only to keep that average 好; they do not enter the pool. STAR, Beijing, ST, halted, illiquid, and off-list ETF names stay out.
 
 ## Configure the process
 
@@ -64,9 +64,11 @@ CORS is open so a separate workbench can call this from another origin. Nothing 
 | `GET` | `/api/params` | Current rule parameters, including `tech_etfs` |
 | `PUT` | `/api/params` | Partial update, then recompute |
 | `GET` | `/api/pool?status=active` | Pool spells. `status` is `active`, `expired`, `exited_stage_low`, or `all` |
-| `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, or `all`. Optional `symbol`, `limit`, `offset` |
+| `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, `buy_suppressed`, or `all`. Optional `symbol`, `limit`, `offset` |
 | `POST` | `/api/scan` | Run the daily pass and the 15-minute pass. Body: `{"refresh": false}` |
-| `GET` | `/api/regime` | Latest reference snapshot for the index and the average price |
+| `GET` | `/api/regime` | Latest reference snapshot for 上证综指 and the average price |
+| `GET` | `/api/charts/{symbol}/daily` | Daily bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
+| `GET` | `/api/charts/{symbol}/15m` | 15-minute bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
 
 `orders_enabled` is always `false`. OpenAPI has no order, broker, or trade path.
 
@@ -75,7 +77,7 @@ Every alert and every pool spell includes:
 - `rule_id` — `observe.v1.entry` or `buy.v1.ma_golden_cross_15m`
 - `market_snapshot` — the trigger bar, indicator values, and nearby K-line context
 - `param_snapshot` — the parameter values used to compute it
-- `regime_snapshot` — both series at the trigger session (`close`, `ma`, `ma_prev`, `good`) and `risk_on` (true only when both are 偏多)
+- `regime_snapshot` — both series at the trigger session (`close`, `ma`, `ma_prev`, `good`) and `risk_on` (true only when both are 好). A market-blocked cross also sets `blocked_by_market`, `block_reason` (`market`), and `block_label` (`被市场条件拦住`)
 
 Alerts are newest first.
 
@@ -112,7 +114,7 @@ A name already in the pool is not re-tested for entry. After it leaves, a later 
 
 - The entry session counts as day 1. The name stays for `pool_ttl_trading_days` sessions (default 10), so the 10th session is still inside and the 11th is expired before that session's buy scan.
 - The stage low stored on the spell is the N-day low **on the entry session**. Later sessions compare their close to that snapshot. A close strictly below it leaves the pool (`exited_stage_low`). A close equal to it stays. The snapshot is required because the N-day low includes that session's own low, so a close cannot be below the same session's stage low.
-- "Trading days" follow the index calendar (沪深300 by default). A halt that simply omits a bar still consumes a market session. If the index series is missing, the calendar falls back to the union of loaded bars and the index leg is unavailable. Names can still enter the pool. Buy alerts stay off until both series can be scored as 偏多.
+- "Trading days" follow the index calendar (上证综指 `000001.SH` by default). A halt that simply omits a bar still consumes a market session. If the index series is missing, the calendar falls back to the union of loaded bars and the index leg is unavailable. Names can still enter the pool. Buy alerts stay off until both series can be scored as 好.
 - The entry is known at the cash close (15:00). Fifteen-minute bars at or before that close are not buy candidates. The exit session's 15-minute bars still are, because the stage-low break is only known at that close. The following session is not.
 
 ### Buy alert (15-minute bars)
@@ -121,19 +123,21 @@ All three have to be true on the session of the 15-minute bar:
 
 - The symbol is still inside an observe spell. A golden cross on anything else is ignored.
 - The fast simple moving average crosses from at or below the slow average to above it.
-- The market is 偏多: **both** 沪深300 and the equal-weight A-share average are 偏多. If either series is weak or unavailable, the cross is dropped and no buy alert is written.
+- The market is 好: **both** 上证综指 and the equal-weight A-share average are 好. If either series is not 好 or is unavailable, no buy alert is written. The cross is stored as `buy_suppressed` with the 15-minute snapshot and both series, and `blocked_by_market` is true.
 
 `buy_fast_period` and `buy_slow_period` (default 5 and 20) are **bar counts on the 15-minute series**, not 5 and 20 trading days converted into bars. Daily observe conditions are not checked again.
 
-### 偏多
+### 好
 
-Each series is scored on its own. 偏多 means the close is **strictly above** its `regime_ma_period` average (default 20) **and** that average is not declining (`MA today >= MA yesterday`). `risk_on` on a snapshot is true only when both series are 偏多. Pool entry does not read it.
+Each series is scored on its own. 好 means the close is **at or above** its `regime_ma_period` average (default 20), including an exact touch (`close >= MA`). The slope of that average is not part of the test. `regime_require_ma_not_declining` defaults to false; set it true to also require `MA today >= MA yesterday`. `risk_on` on a snapshot is true only when both series are 好. Pool entry does not read it.
 
-- Index, default `000300.SH` (沪深300). Change `index_symbol`. Bare `000300` is accepted and stored as `000300.SH`.
-- Average price, default mode `equal_weight_proxy`. This is the equal-weight mean of daily closes of the **loaded A-shares** that pass the board, ST, and halt filters. ETFs are not in the average. Liquidity is not required, so a quiet eligible name still counts. AkShare does not publish the exchange 两市平均股价 as a historical series, and in `akshare` mode the average is only as broad as the names actually fetched (the turnover cap plus anything that cleared the board filters inside that cap). It is a proxy.
+- Index, default `000001.SH` (上证综指). This is not 沪深300 and not the stock `000001.SZ`. Change `index_symbol`. Bare `000001` on the index field is stored as `000001.SH`. Bare `000001` as a stock symbol stays `000001.SZ`.
+- Average price, default mode `equal_weight_proxy`. This is the arithmetic mean of daily closes of eligible A-shares, excluding ST/*ST and halted names. A halted session is left out of that day and is not filled in. ETFs are not in the average. Liquidity is not required, so a quiet eligible name still counts. AkShare does not publish the exchange 两市平均股价 as a historical series, and in `akshare` mode the average is only as broad as the names actually fetched (the turnover cap plus anything that cleared the board filters inside that cap). It is a proxy.
 - Set `average_price_mode` to `symbol` and `average_price_symbol` to a series AkShare can load as an index, for example `000985.SH` (中证全指). That index is cap-weighted, not equal-weight. The loader is the swap point: `app/data/average_price.py` builds the proxy, and the AkShare provider fills a symbol series when that mode is selected.
 
-A weak index, a weak average, or a missing series does not stop a valid stock from entering the pool. It does stop buy alerts. The snapshot is still stored on the pool row and on every observe alert. `good` is `null` and `status` is `unavailable` when a series cannot be scored; that leg is not 偏多.
+A weak index, a weak average, or a missing series does not stop a valid stock from entering the pool. It does stop buy alerts. The cross is still returned as a suppressed buy. The snapshot is stored on the pool row, on every observe alert, and on every buy or suppressed-buy record. `good` is `null` and `status` is `unavailable` when a series cannot be scored; that leg is not 好.
+
+Chart reads use the same `rsi_period` as the observe rule unless the request passes `rsi_period`. A bar that was not loaded is omitted. RSI is `null` until the period can be computed. Nothing is filled in.
 
 ## Data sources and missing data
 
@@ -160,7 +164,8 @@ What happens when data is missing:
 | History too short for the lookbacks | No entry. The last session is counted under `insufficient_history`. |
 | Index history missing | Index leg `unavailable`. Calendar falls back to loaded bars. Pool entry still runs. Buy alerts stay off. |
 | Average-price series missing | That leg is `unavailable`. Pool entry still runs. Buy alerts stay off. |
-| No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. |
+| No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert and no suppressed-buy record. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. |
+| Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |
 
 ## Layout

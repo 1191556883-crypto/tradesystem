@@ -22,6 +22,8 @@ def test_board_classification():
     assert not is_eligible_ashare_code("920001")
     assert canonical_symbol("000001") == "000001.SZ"
     assert canonical_symbol("sh600000") == "600000.SH"
+    assert canonical_index_symbol("000001") == "000001.SH"
+    assert canonical_index_symbol("000001.SH") == "000001.SH"
     assert canonical_index_symbol("000300") == "000300.SH"
 
 

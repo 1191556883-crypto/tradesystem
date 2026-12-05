@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import math
+from datetime import date, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from app import __version__
-from app.domain.models import Alert, DataWarning, PoolMember, RegimeSnapshot, RuleParams, RuleParamsPatch, ScanResult
+from app.domain.indicators import rsi_wilder
+from app.domain.models import (
+    Alert,
+    DailyBar,
+    DataWarning,
+    IntradayBar,
+    PoolMember,
+    RegimeSnapshot,
+    RuleParams,
+    RuleParamsPatch,
+    ScanResult,
+)
+from app.domain.symbols import canonical_symbol
 from app.safety import BUY_RULE_ID, OBSERVE_RULE_ID, ORDERS_ENABLED
 from app.services.engine import AlertEngine
 
@@ -54,6 +67,25 @@ class RegimeResponse(BaseModel):
 class ParamsUpdateResponse(BaseModel):
     params: RuleParams
     scan: ScanResult
+
+
+class ChartBar(BaseModel):
+    trade_date: date | None = None
+    end_time: datetime | None = None
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    rsi: float | None = None
+
+
+class ChartResponse(BaseModel):
+    symbol: str
+    name: str | None = None
+    timeframe: Literal["1d", "15m"]
+    rsi_period: int
+    bars: list[ChartBar] = Field(default_factory=list)
 
 
 def _engine(request: Request) -> AlertEngine:
@@ -109,7 +141,7 @@ def get_pool(
 @router.get("/api/alerts", response_model=AlertResponse, tags=["alerts"])
 def get_alerts(
     request: Request,
-    alert_type: Literal["all", "observe", "buy"] = Query(default="all", alias="type"),
+    alert_type: Literal["all", "observe", "buy", "buy_suppressed"] = Query(default="all", alias="type"),
     symbol: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
@@ -140,17 +172,124 @@ def get_regime(request: Request) -> RegimeResponse:
         return RegimeResponse(
             regime=None,
             risk_on=False,
-            detail="No scan yet. Buy alerts need both series 偏多. Pool entry does not.",
+            detail="No scan yet. Buy alerts need both 上证综指 and the all-A average to be 好. Pool entry does not.",
         )
     return RegimeResponse(
         regime=result.regime,
         risk_on=result.regime.risk_on,
         detail=(
-            "Both series are 偏多, so buy alerts are allowed."
+            "Both 上证综指 and the all-A average are 好, so buy alerts are allowed."
             if result.regime.risk_on
-            else "At least one series is not 偏多, so buy alerts are suppressed. Names can still enter the observe pool."
+            else "At least one series is not 好, so buy alerts are suppressed. Names can still enter the observe pool. A golden cross is kept and marked blocked by the market."
         ),
     )
+
+
+@router.get("/api/charts/{symbol}/daily", response_model=ChartResponse, tags=["charts"])
+def get_daily_chart(
+    symbol: str,
+    request: Request,
+    rsi_period: int | None = Query(default=None, ge=2),
+) -> ChartResponse:
+    """Daily bars with OHLC, volume, and RSI. Missing bars are omitted."""
+    return _chart(request, symbol, "1d", rsi_period)
+
+
+@router.get("/api/charts/{symbol}/15m", response_model=ChartResponse, tags=["charts"])
+def get_intraday_chart(
+    symbol: str,
+    request: Request,
+    rsi_period: int | None = Query(default=None, ge=2),
+) -> ChartResponse:
+    """15-minute bars with OHLC, volume, and RSI. Missing bars are omitted."""
+    return _chart(request, symbol, "15m", rsi_period)
+
+
+def _chart(
+    request: Request,
+    raw_symbol: str,
+    timeframe: Literal["1d", "15m"],
+    rsi_period: int | None,
+) -> ChartResponse:
+    engine = _engine(request)
+    try:
+        symbol = canonical_symbol(raw_symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    period = engine.params.rsi_period if rsi_period is None else rsi_period
+    name, bars = _chart_bars(engine, symbol, timeframe)
+    return ChartResponse(
+        symbol=symbol,
+        name=name,
+        timeframe=timeframe,
+        rsi_period=period,
+        bars=_chart_points(bars, timeframe, period),
+    )
+
+
+def _chart_bars(engine: AlertEngine, symbol: str, timeframe: Literal["1d", "15m"]):
+    dataset = engine.dataset
+    if dataset is None:
+        return None, []
+    instrument = next((item for item in dataset.instruments if item.symbol == symbol), None)
+    if instrument is None:
+        return None, []
+    if timeframe == "1d":
+        return instrument.name, list(instrument.daily)
+    if instrument.intraday:
+        return instrument.name, list(instrument.intraday)
+    try:
+        loaded = engine.provider.load_intraday([symbol]).get(symbol) or []
+    except Exception:  # noqa: BLE001 - a chart read must not invent bars
+        loaded = []
+    return instrument.name, list(loaded)
+
+
+def _chart_points(
+    bars: list[DailyBar] | list[IntradayBar],
+    timeframe: Literal["1d", "15m"],
+    rsi_period: int,
+) -> list[ChartBar]:
+    usable: list[DailyBar | IntradayBar] = []
+    for bar in bars:
+        if not _finite_bar(bar):
+            continue
+        usable.append(bar)
+    rsi_values = rsi_wilder([bar.close for bar in usable], rsi_period) if usable else []
+    points: list[ChartBar] = []
+    for bar, rsi in zip(usable, rsi_values, strict=True):
+        if timeframe == "1d":
+            assert isinstance(bar, DailyBar)
+            points.append(
+                ChartBar(
+                    trade_date=bar.trade_date,
+                    open=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    volume=bar.volume,
+                    rsi=rsi,
+                )
+            )
+        else:
+            assert isinstance(bar, IntradayBar)
+            points.append(
+                ChartBar(
+                    trade_date=bar.end_time.date(),
+                    end_time=bar.end_time,
+                    open=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    volume=bar.volume,
+                    rsi=rsi,
+                )
+            )
+    return points
+
+
+def _finite_bar(bar: DailyBar | IntradayBar) -> bool:
+    return all(math.isfinite(value) for value in (bar.open, bar.high, bar.low, bar.close, bar.volume))
 
 
 def _require_scan(request: Request) -> ScanResult:

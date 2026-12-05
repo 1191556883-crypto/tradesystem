@@ -1,13 +1,12 @@
-"""Market regime for the index and the A-share average price.
+"""Market regime for 上证综指 and the A-share average price.
 
-偏多 / good for one series means both of the following on that series alone:
-
-* the session close is strictly above its MA
-* that MA is not declining versus the previous session (MA today >= MA yesterday)
+好 / good for one series means the session close is at or above its MA,
+including an exact touch (``close >= MA``). The MA's slope is not part of
+the test unless ``require_ma_not_declining`` is set.
 
 The two series are scored independently. Observe-pool entry ignores them.
-A buy alert requires both series to be 偏多 on the session of the 15-minute bar.
-A missing series is not 偏多.
+A buy alert requires both series to be 好 on the session of the 15-minute bar.
+A missing series is not 好.
 """
 
 from __future__ import annotations
@@ -18,12 +17,25 @@ from app.domain.indicators import sma
 from app.domain.models import AveragePriceSeries, DailyBar, RegimeLeg, RegimeSnapshot
 
 
-def is_regime_good(close: float, ma: float, ma_prev: float) -> bool:
-    return close > ma and ma >= ma_prev
+def is_regime_good(
+    close: float,
+    ma: float,
+    ma_prev: float | None = None,
+    *,
+    require_ma_not_declining: bool = False,
+) -> bool:
+    """好 when ``close >= ma``. The declining-MA gate is optional and defaults off."""
+    if close < ma:
+        return False
+    if not require_ma_not_declining:
+        return True
+    if ma_prev is None:
+        return False
+    return ma >= ma_prev
 
 
 def market_is_risk_on(snapshot: RegimeSnapshot) -> bool:
-    """True when 沪深300 and the A-share average are both 偏多.
+    """True when 上证综指 and the A-share average are both 好.
 
     ``good is True`` rejects a weak reading and an unavailable series.
     """
@@ -40,6 +52,7 @@ def evaluate_regime_leg(
     ma_period: int,
     symbol: str | None = None,
     sample_size: int | None = None,
+    require_ma_not_declining: bool = False,
 ) -> RegimeLeg:
     by_date = {bar.trade_date: bar for bar in bars}
     bar = by_date.get(as_of)
@@ -49,7 +62,10 @@ def evaluate_regime_leg(
     ordered.sort(key=lambda item: item.trade_date)
     closes = [item.close for item in ordered]
     averages = sma(closes, ma_period)
-    if len(averages) < 2 or averages[-1] is None or averages[-2] is None:
+    ma = averages[-1] if averages else None
+    ma_prev = averages[-2] if len(averages) >= 2 else None
+    if ma is None or (require_ma_not_declining and ma_prev is None):
+        needed = ma_period + 1 if require_ma_not_declining else ma_period
         return _unavailable(
             role,
             source,
@@ -57,11 +73,8 @@ def evaluate_regime_leg(
             ma_period,
             symbol,
             as_of,
-            f"Need at least {ma_period + 1} sessions to score the regime.",
+            f"Need at least {needed} sessions to score the regime.",
         )
-    ma = averages[-1]
-    ma_prev = averages[-2]
-    assert ma is not None and ma_prev is not None
     return RegimeLeg(
         role=role,  # type: ignore[arg-type]
         source=source,
@@ -73,7 +86,12 @@ def evaluate_regime_leg(
         ma=ma,
         ma_prev=ma_prev,
         ma_period=ma_period,
-        good=is_regime_good(bar.close, ma, ma_prev),
+        good=is_regime_good(
+            bar.close,
+            ma,
+            ma_prev,
+            require_ma_not_declining=require_ma_not_declining,
+        ),
         sample_size=sample_size,
     )
 
@@ -85,18 +103,21 @@ def build_regime_snapshot(
     average_price: AveragePriceSeries | None,
     as_of: date,
     ma_period: int,
+    require_ma_not_declining: bool = False,
 ) -> RegimeSnapshot:
     index_leg = evaluate_regime_leg(
         role="index",
         source="index",
         detail=(
-            f"Index {index_symbol}. Both this series and the average price must be 偏多 "
-            "for a buy alert. Pool entry does not use them."
+            f"Index {index_symbol} (上证综指 when this is 000001.SH). "
+            "Both this series and the average price must be 好 for a buy alert. "
+            "Pool entry does not use them."
         ),
         bars=index_bars,
         as_of=as_of,
         ma_period=ma_period,
         symbol=index_symbol,
+        require_ma_not_declining=require_ma_not_declining,
     )
     if average_price is None or not average_price.bars:
         average_leg = _unavailable(
@@ -119,9 +140,9 @@ def build_regime_snapshot(
             ma_period=ma_period,
             symbol=average_price.symbol,
             sample_size=sample,
+            require_ma_not_declining=require_ma_not_declining,
         )
-    snapshot = RegimeSnapshot(index=index_leg, average_price=average_leg)
-    return snapshot
+    return RegimeSnapshot(index=index_leg, average_price=average_leg)
 
 
 def _unavailable(

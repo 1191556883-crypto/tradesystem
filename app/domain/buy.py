@@ -1,9 +1,10 @@
-"""Buy alert: 5/20 golden cross on the 15-minute chart, while in the pool, in a 偏多 market.
+"""Buy alert: 5/20 golden cross on the 15-minute chart, while in the pool, while the market is 好.
 
 The MA lengths are bar counts on the 15-minute series. They are not converted
 from 5 and 20 trading days into bars. A symbol with no spell covering the bar
-never produces a buy alert. The scanner also drops the cross unless both
-沪深300 and the A-share average are 偏多 on that session.
+never produces a buy alert. The scanner emits the alert only when both
+上证综指 and the A-share average are 好 on that session. A cross in a weak
+market is kept as a blocked record instead of being dropped.
 """
 
 from __future__ import annotations
