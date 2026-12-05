@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>股票纪律交易系统 第一版验收用例</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body { font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; color: #1a1a1a; line-height: 1.55; max-width: 920px; margin: 24px auto 64px; padding: 0 28px; }
+  h1 { font-size: 26px; margin: 0 0 8px; }
+  .sub { color: #555; margin: 0 0 24px; }
+  h2 { font-size: 18px; border-bottom: 1px solid #ddd; padding-bottom: 6px; margin-top: 32px; }
+  h3 { font-size: 15px; margin: 20px 0 8px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 18px; font-size: 13.5px; }
+  th, td { border: 1px solid #ccc; padding: 6px 8px; vertical-align: top; text-align: left; }
+  th { background: #f4f4f4; font-weight: 600; }
+  .id { white-space: nowrap; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .p0 { color: #a40000; font-weight: 600; }
+  .p1 { color: #8a5a00; font-weight: 600; }
+  .note { background: #f7f7f7; border-left: 3px solid #888; padding: 8px 12px; margin: 12px 0 20px; }
+  ul { margin: 6px 0 14px 20px; }
+  li { margin: 3px 0; }
+</style>
+</head>
+<body>
+<h1>股票纪律交易系统 第一版验收用例</h1>
+<p class="sub">依据群内已锁定口径整理，供评审。阈值在工作台可调；下列默认值用于第一版验收。未写出入场以外的卖出纪律，本版不覆盖卖出用例。</p>
+
+<div class="note">验收原则：系统只提示、不碰真实下单；每条提示都要能对上触发它的规则、当时行情和所用参数。持续下跌的天数和跌幅第一版不做进池硬条件。</div>
+
+<h2>一、第一版默认口径</h2>
+<table>
+  <tr><th>项目</th><th>默认口径</th></tr>
+  <tr><td>标的范围</td><td>A股排除科创板、北交所；科技类ETF用可配置名单</td></tr>
+  <tr><td>活跃度</td><td>近20个交易日日均成交额不低于5000万；ST、停牌不纳入</td></tr>
+  <tr><td>放量</td><td>成交量达到前20日均量的1.5倍及以上</td></tr>
+  <tr><td>放量下跌</td><td>收阴，且当日放量（按上条）</td></tr>
+  <tr><td>阶段低点</td><td>近20个交易日最低价</td></tr>
+  <tr><td>底部区域</td><td>阶段低点上方10%以内（含10%，即价格不超过低点的110%）</td></tr>
+  <tr><td>底部持续放量</td><td>连续3日放量，且这3日都落在底部区域内</td></tr>
+  <tr><td>止跌确认</td><td>近3个交易日不再创近20日新低，才允许进观察池</td></tr>
+  <tr><td>价格条件</td><td>价格创20日新低</td></tr>
+  <tr><td>RSI</td><td>RSI(14) 较前一日抬升，且低于30</td></tr>
+  <tr><td>乖离率背离</td><td>对照MA20：价格创新低，但BIAS未创新低</td></tr>
+  <tr><td>进池方式</td><td>以上定量条件同时满足后自动进入观察池，无需人工确认</td></tr>
+  <tr><td>观察期</td><td>保留10个交易日；收盘跌破阶段低点则提前出池</td></tr>
+  <tr><td>买入信号</td><td>仍在观察池内，15分钟图5周期均线上穿20周期均线；不必重验全部日K条件</td></tr>
+  <tr><td>市场环境（买入硬开关）</td><td>大盘用上证综指，平均股价用全A（不含ST、停牌）算术平均价。两者都收在各自20日均线上方（含触及）才允许发买入提示。不满足时可进池，但不发买入提示，并标明是被市场条件拦住</td></tr>
+</table>
+
+<h2>二、安全与原则（回归必测）</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-S01</td><td>系统不接入任何下单接口</td><td>检查前后端与配置：不存在下单、委托、交易通道相关接口或入口。预期：无法从本系统发出真实买卖委托。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-S02</td><td>界面只有提示，没有下单按钮或误触路径</td><td>走完观察、买入提示全流程，检查提示卡片、快捷键和右键菜单。预期：只能看到提示和复盘记录，不能提交订单。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-S03</td><td>提示可对账</td><td>制造一条观察提示和一条买入提示。预期：每条都带规则标识、触发时的行情快照、当时所用参数快照、对应K线和触发条件，以及当时大盘和平均股价状态。</td><td class="p0">P0</td></tr>
+</table>
+
+<h2>三、标的筛选</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-U01</td><td>科创板股票不进池</td><td>构造一只科创板标的，形态和其他定量条件全部满足。预期：不进入观察池，也不出买入提示。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-U02</td><td>北交所股票不进池</td><td>同上，标的为北交所。预期：不进池、不出买入提示。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-U03</td><td>沪深A股可进池</td><td>沪市或深市非科创、非北交所股票，条件满足。预期：可以进入观察池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-U04</td><td>科技ETF按可配置名单过滤</td><td>名单内ETF条件满足应可进池；名单外ETF即使形态满足也不进池。修改名单后重算，结果跟着变。</td><td class="p1">P1</td></tr>
+  <tr><td class="id">TC-U05</td><td>冷门股不进池</td><td>近20日日均成交额低于5000万，其余条件满足。预期：不进入观察池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-U06</td><td>活跃度边界</td><td>日均成交额刚好5000万可进池（其他条件满足）；略低于5000万不进池。</td><td class="p1">P1</td></tr>
+  <tr><td class="id">TC-U07</td><td>ST、停牌不纳入</td><td>ST或停牌股即使成交额和形态满足。预期：不进观察池。</td><td class="p0">P0</td></tr>
+</table>
+
+<h2>四、观察池进入</h2>
+<p>进池须同时满足：标的筛选通过、放量下跌、底部连续3日放量（落在底部区域内）、价格创20日新低、RSI条件、乖离率背离、近3个交易日不再创近20日新低。缺一不可。持续下跌天数和跌幅不做硬门槛。</p>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-E01</td><td>全部定量条件满足则自动进池</td><td>按默认口径构造完整满足的日K。预期：自动进入观察池，无需人工确认是否到底部。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E02</td><td>缺任一条件不进池</td><td>分别单独去掉：放量下跌、底部连续3日放量、价格20日新低、RSI抬升、RSI低于30、乖离率背离。预期：六种情况均不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E03</td><td>放量下跌未达1.5倍不进池</td><td>收阴但成交量只有前20日均量的1.49倍量级，其余满足。预期：不进池。达到1.5倍（收阴）则可通过该条件。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E04</td><td>放量但收阳，不算放量下跌</td><td>当日放量但收阳。预期：不满足放量下跌，不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E05</td><td>底部区域边界（含10%）</td><td>价格刚好为近20日最低价的110%，连续3日放量落在该位置。预期：算在区内，该条件通过。超过110%则该条件失败，不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E06</td><td>连续3日放量必须都在底部区域内</td><td>有连续3日放量，但其中一日价格超出阶段低点上方10%。预期：不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E07</td><td>放量不是连续3日</td><td>5日里只有3日放量但不连续，或连续只有2日放量。预期：不满足底部持续放量，不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E08</td><td>近3日仍在刷新20日最低价不进池</td><td>其他条件满足，但近3个交易日仍在创近20日新低。预期：不进观察池（避免把下跌放量当成底部）。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E09</td><td>近3日不再创新低才允许进池</td><td>低点出现后，近3个交易日不再刷新近20日最低价，其余条件满足。预期：可以进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E10</td><td>RSI边界</td><td>RSI(14) 为29.9且较前一日抬升，可通过该条件；等于或高于30，或较前一日未抬升，则不进池。</td><td class="p1">P1</td></tr>
+  <tr><td class="id">TC-E11</td><td>乖离率背离判定</td><td>价格创20日新低，但MA20的BIAS未创新低，该条件通过。若价格新低的同时BIAS也创新低，则不视为背离，不进池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-E12</td><td>日线图标注供复核</td><td>进入观察池的标的，日线图上标出跌势、放量下跌、底部连续放量，以及RSI和乖离率背离。预期：标注与进池依据一致，便于人工复核。</td><td class="p1">P1</td></tr>
+</table>
+
+<h2>五、观察池退出</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-X01</td><td>满10个交易日出池</td><td>标的进入观察池后，在未提前出池的前提下经过10个交易日。预期：自动出池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-X02</td><td>收盘跌破阶段低点提前出池</td><td>观察期内某日收盘价跌破进池所用的近20日最低价（阶段低点）。预期：当日收盘后出池，不必等到10日。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-X03</td><td>出池后15分钟金叉不再提示买入</td><td>标的已出观察池，随后15分钟出现5周期均线上穿20周期均线，即使市场环境为「好」。预期：不出买入提示。</td><td class="p0">P0</td></tr>
+</table>
+
+<h2>六、买入提示与市场硬开关</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-B01</td><td>池内15分钟金叉且市场为「好」时提示买入</td><td>标的在观察池中，上证综指和全A平均股价均收在各自20日均线上方（含触及），15分钟5周期均线上穿20周期均线。预期：发出买入提示，并带上规则、K线、参数和市场状态。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B02</td><td>未进观察池即使金叉也不出买入提示</td><td>标的不在观察池，15分钟出现金叉，市场为「好」。预期：不出买入提示。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B03</td><td>买入时不必重验全部日K条件</td><td>标的仍在池内，部分日K进池条件在买入当日已不再全部成立，但15分钟金叉出现且市场为「好」。预期：仍提示买入。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B04</td><td>均线定义：15分钟按5/20周期，不是按交易日换算</td><td>用5/20根15分钟K线的均线金叉应触发；若按5日/20日换算周期（如80/320）才金叉、而5/20周期未金叉，则不应按后者触发。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B05</td><td>市场未同时偏多时不发买入提示</td><td>标的在池内且15分钟金叉，但上证综指或全A平均股价有一个未收在其20日均线上方。预期：不发买入提示；标的留在观察池。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B06</td><td>市场条件不拦进池</td><td>大盘或平均股价不满足「好」，但个股日K定量条件全部满足。预期：仍可进入观察池，只是不发买入提示。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B07</td><td>已在池中、市场后来转弱</td><td>进池时市场为「好」，之后市场转弱，此时出现15分钟金叉。预期：不出买入信号，标的仍留在池里。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B08</td><td>市场转好后恢复买入提示</td><td>因市场不好而暂停买入的在池标的，市场重新同时满足「好」，且再次出现（或仍有效的）15分钟金叉买点。预期：提示买入。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B09</td><td>「好」的边界：收盘触及20日均线算满足</td><td>上证综指或平均股价收盘刚好等于各自20日均线。预期：该项视为满足。收盘低于均线则该项不满足。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-B10</td><td>暂停买入时展示要写清楚</td><td>因市场条件暂停买入时，查看工作台顶部和观察池列表。预期：能明确看出是被市场条件拦住，而不是系统没有信号；顶部展示大盘和平均股价状态。</td><td class="p0">P0</td></tr>
+</table>
+
+<h2>七、参数可调、重算与异常</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-P01</td><td>改阈值后观察池和提示跟着变</td><td>在工作台分别调整活跃度门槛、放量倍数、底部区域比例、RSI周期和低位、新低天数、均线周期、市场均线门槛等，保存后重算。预期：观察池成员和买入提示按新参数变化；新提示带上新的参数快照。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-P02</td><td>非法参数不能静默算错</td><td>输入空值、0、负数、明显超范围（如放量倍数为0或底部区域为负）。预期：给予明确错误或校验提示，不按错误值静默计算，也不误发提示。</td><td class="p0">P0</td></tr>
+  <tr><td class="id">TC-P03</td><td>科技ETF名单变更后重算</td><td>将某ETF移入或移出名单后重算。预期：观察池结果与名单一致。</td><td class="p1">P1</td></tr>
+</table>
+
+<h2>八、工作台与复盘</h2>
+<table>
+  <tr><th>编号</th><th>用例</th><th>步骤与预期</th><th>优先级</th></tr>
+  <tr><td class="id">TC-W01</td><td>可配置纪律参数并查看盘中提示</td><td>在电脑网页工作台修改参数、查看观察池和买入提示。预期：配置可保存，提示实时或按约定刷新可见。</td><td class="p1">P1</td></tr>
+  <tr><td class="id">TC-W02</td><td>可记录是否按纪律执行</td><td>对一条买入提示标记已执行或未执行。预期：记录被保存，便于复盘，且该操作不会触发下单。</td><td class="p1">P1</td></tr>
+</table>
+
+<h2>九、建议验收顺序</h2>
+<ol>
+  <li>先跑 TC-S01、TC-S02，确认没有下单能力。</li>
+  <li>再跑进池与筛选：TC-U、TC-E，尤其是底部10%边界、连续3日放量和近3日不创新低。</li>
+  <li>然后跑出池与买入：TC-X、TC-B，重点验证「未进池不出买点」和市场硬开关。</li>
+  <li>最后跑参数重算、非法参数和工作台复盘：TC-P、TC-W。</li>
+</ol>
+<p>如口径有改，用例随阈值和规则一起调整。卖出纪律确定后另补用例。</p>
+</body>
+</html>
