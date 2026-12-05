@@ -6,11 +6,12 @@ is required once a code is stored; parsers accept a bare 6-digit code.
 
 from __future__ import annotations
 
-# Indexes are not stocks. Bare ``000001`` is Ping An Bank (SZ), never the
-# Shanghai composite. Callers that mean an index must pass an explicit suffix
-# or one of the codes below.
+# Indexes are not stocks. Bare ``000001`` passed to ``canonical_symbol`` is
+# Ping An Bank (``000001.SZ``). The same digits passed to
+# ``canonical_index_symbol`` are the Shanghai Composite (``000001.SH``).
 _INDEX_EXCHANGE = {
-    "000300": "SH",  # 沪深300
+    "000001": "SH",  # 上证综指. Regime benchmark. Not the stock 000001.SZ.
+    "000300": "SH",  # 沪深300. Accepted as an index code, not the regime benchmark.
     "000905": "SH",  # 中证500
     "000852": "SH",  # 中证1000
     "000016": "SH",  # 上证50
@@ -55,7 +56,7 @@ def canonical_symbol(raw: str) -> str:
 
 
 def canonical_index_symbol(raw: str) -> str:
-    """Normalize an index code. Bare ``000300`` becomes ``000300.SH``."""
+    """Normalize an index code. Bare ``000001`` becomes ``000001.SH`` (上证综指)."""
     text = raw.strip().upper().replace(" ", "")
     if not text:
         raise ValueError("Index symbol is empty")
@@ -68,7 +69,7 @@ def canonical_index_symbol(raw: str) -> str:
         if code in _INDEX_EXCHANGE:
             return f"{code}.{_INDEX_EXCHANGE[code]}"
     raise ValueError(
-        "Index symbol needs an exchange suffix, for example 000300.SH"
+        "Index symbol needs an exchange suffix, for example 000001.SH"
     )
 
 

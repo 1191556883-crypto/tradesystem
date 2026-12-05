@@ -11,7 +11,10 @@ from app.domain.symbols import canonical_index_symbol, canonical_symbol
 
 AveragePriceMode = Literal["equal_weight_proxy", "symbol"]
 PoolStatus = Literal["active", "expired", "exited_stage_low"]
-AlertType = Literal["observe", "buy"]
+AlertType = Literal["observe", "buy", "buy_suppressed"]
+
+# Shown on a golden cross that was not emitted because a market series was not 好.
+MARKET_BLOCK_LABEL = "被市场条件拦住"
 
 
 def default_tech_etfs() -> list[str]:
@@ -106,15 +109,22 @@ class RuleParams(BaseModel):
         description="Slow MA length in 15-minute bars. This is not 20 trading days.",
     )
 
-    index_symbol: str = Field("000300.SH", description="Reference index. Default is CSI 300 (沪深300). Not a signal gate.")
+    index_symbol: str = Field(
+        "000001.SH",
+        description="Benchmark for 好. Default is the Shanghai Composite (上证综指, 000001.SH), not CSI 300 and not the stock 000001.SZ.",
+    )
     regime_ma_period: int = Field(
         20,
         ge=2,
-        description="MA length for 偏多 on the index and the average price. Both must pass before a buy alert.",
+        description="MA length for 好 on the index and the average price. A series is 好 when close >= this MA. Both must be 好 before a buy alert.",
+    )
+    regime_require_ma_not_declining: bool = Field(
+        False,
+        description="Optional extra gate, off by default. When true, 好 also requires MA today >= MA yesterday.",
     )
     average_price_mode: AveragePriceMode = Field(
         "equal_weight_proxy",
-        description="equal_weight_proxy computes an equal-weight close from loaded A-shares. symbol fetches average_price_symbol instead.",
+        description="equal_weight_proxy is the arithmetic mean of eligible A-share closes, excluding ST/*ST and halted names. symbol fetches average_price_symbol instead.",
     )
     average_price_symbol: str | None = Field(
         None,
@@ -165,6 +175,7 @@ class RuleParamsPatch(BaseModel):
     buy_slow_period: int | None = Field(None, ge=2)
     index_symbol: str | None = None
     regime_ma_period: int | None = Field(None, ge=2)
+    regime_require_ma_not_declining: bool | None = None
     average_price_mode: AveragePriceMode | None = None
     average_price_symbol: str | None = None
 
@@ -215,7 +226,7 @@ class DataWarning(BaseModel):
 
 
 class RegimeLeg(BaseModel):
-    """One series. `good` is 偏多 for that series alone."""
+    """One series. `good` is 好 for that series alone: close >= MA."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -236,8 +247,8 @@ class RegimeLeg(BaseModel):
 class RegimeSnapshot(BaseModel):
     """Both series at one session.
 
-    ``risk_on`` is true only when each series is 偏多. Pool entry ignores it.
-    Buy alerts require it.
+    ``risk_on`` is true only when each series is 好 (close >= MA). Pool entry
+    ignores it. Buy alerts require it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -284,6 +295,9 @@ class Alert(BaseModel):
     id: str
     rule_id: str
     alert_type: AlertType
+    blocked_by_market: bool = False
+    block_reason: Literal["market"] | None = None
+    block_label: str | None = None
     symbol: str
     name: str
     triggered_at: datetime
@@ -345,6 +359,7 @@ class ScanResult(BaseModel):
     pool_active: int
     observe_alerts: int
     buy_alerts: int
+    suppressed_buy_alerts: int = 0
     warnings: list[DataWarning]
     latest_day_rejections: dict[str, int]
     regime: RegimeSnapshot | None = None

@@ -1,13 +1,12 @@
 """Equal-weight A-share average price.
 
-AkShare does not expose the exchange-published 两市平均股价 (the official
-Shanghai + Shenzhen average price) as a historical series. The default proxy
-is the equal-weight mean of closes of the A-share names loaded for the scan
-after the board, ST, and suspension filters. ETFs are not included. Liquidity
+The series is the arithmetic mean of eligible A-share closes, excluding
+ST/*ST names and halted names or sessions. ETFs are not included. Liquidity
 is not required, so a quiet-but-eligible name still counts.
 
-This is a liquid-or-loaded universe proxy, not the full listed universe, when
-the data source only fetches a capped symbol list. Swap it by setting
+AkShare does not expose the exchange-published 两市平均股价 as a historical
+series. When the data source only fetches a capped symbol list, the mean is
+that loaded eligible set, not every listed name. Swap it by setting
 ``average_price_mode`` to ``symbol`` and pointing ``average_price_symbol`` at
 any series the provider can load (for example 000985.SH, which is cap-weighted
 CSI All Share and is not equal-weight).
@@ -18,20 +17,28 @@ from __future__ import annotations
 from collections import defaultdict
 
 from app.domain.models import AveragePriceSeries, DailyBar, Instrument
+from app.domain.symbols import is_eligible_ashare_code, split_symbol
+from app.domain.universe import bar_looks_halted, is_st_name
 
 EQUAL_WEIGHT_SOURCE = "equal_weight_proxy"
 EQUAL_WEIGHT_DETAIL = (
-    "Equal-weight mean of daily closes for loaded A-shares that pass the board, "
-    "ST, and suspension filters. ETFs are excluded. This is not the exchange-published "
-    "两市平均股价; use average_price_mode=symbol to supply a different series."
+    "Arithmetic mean of daily closes for eligible A-shares, excluding ST/*ST and halted names. "
+    "A halted session (zero volume and zero turnover) is left out of that day and is not filled in. "
+    "ETFs are excluded. This is not the exchange-published 两市平均股价; "
+    "use average_price_mode=symbol to supply a different series."
 )
 
 
 def build_equal_weight(instruments: list[Instrument]) -> AveragePriceSeries:
     buckets: dict[str, list[DailyBar]] = defaultdict(list)
     for instrument in instruments:
+        if instrument.suspended or is_st_name(instrument.name):
+            continue
+        code, _exchange = split_symbol(instrument.symbol)
+        if not is_eligible_ashare_code(code):
+            continue
         for bar in instrument.daily:
-            if bar.close is None:
+            if bar.close is None or bar_looks_halted(bar):
                 continue
             buckets[bar.trade_date.isoformat()].append(bar)
     bars: list[DailyBar] = []

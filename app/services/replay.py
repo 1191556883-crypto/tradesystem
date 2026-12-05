@@ -1,7 +1,9 @@
 """Replay daily entry/exit and 15-minute buy alerts from a loaded dataset.
 
 Changing parameters and running this again is the recompute. Regime snapshots
-are attached and are not consulted when deciding entry or a buy.
+are attached to pool rows and to every alert. They do not decide observe-pool
+entry. A buy alert is emitted only when both series are 好; otherwise the
+cross is kept and marked blocked by the market.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from app.data.average_price import EQUAL_WEIGHT_DETAIL, EQUAL_WEIGHT_SOURCE, bui
 from app.domain.buy import buy_crosses_for_spell
 from app.domain.calendar import session_close, shift_sessions
 from app.domain.models import (
+    MARKET_BLOCK_LABEL,
     Alert,
     AveragePriceSeries,
     BarSnapshot,
@@ -91,7 +94,7 @@ def run_replay(
                     code="missing_index_calendar",
                     message=(
                         "Index sessions are missing. The calendar is the union of loaded daily bars. "
-                        "Pool entry still runs. Buy alerts need both series 偏多, so they stay off until the index is available."
+                        "Pool entry still runs. Buy alerts need both series 好, so they stay off until the index is available."
                     ),
                 )
             )
@@ -115,6 +118,7 @@ def run_replay(
                 average_price=average,
                 as_of=day,
                 ma_period=params.regime_ma_period,
+                require_ma_not_declining=params.regime_require_ma_not_declining,
             )
             regime_cache[day] = cached
         return cached
@@ -207,8 +211,6 @@ def run_replay(
         for index, fast_prev, slow_prev, fast_now, slow_now in buy_crosses_for_spell(spell, bars, params):
             bar = bars[index]
             regime = regime_on(bar.end_time.date())
-            if not market_is_risk_on(regime):
-                continue
             alert = _buy_alert(
                 spell,
                 bar,
@@ -221,6 +223,7 @@ def run_replay(
                 param_snapshot,
                 regime,
                 params,
+                blocked_by_market=not market_is_risk_on(regime),
             )
             alerts[alert.id] = alert
 
@@ -240,6 +243,7 @@ def run_replay(
         pool_active=active,
         observe_alerts=sum(1 for item in ordered_alerts if item.alert_type == "observe"),
         buy_alerts=sum(1 for item in ordered_alerts if item.alert_type == "buy"),
+        suppressed_buy_alerts=sum(1 for item in ordered_alerts if item.alert_type == "buy_suppressed"),
         warnings=warnings,
         latest_day_rejections=dict(rejections),
         regime=regime_on(as_of),
@@ -312,6 +316,7 @@ def _buy_alert(
     param_snapshot: dict[str, Any],
     regime: RegimeSnapshot,
     params: RuleParams,
+    blocked_by_market: bool = False,
 ) -> Alert:
     start = max(0, index - 39)
     snapshot = MarketSnapshot(
@@ -328,6 +333,7 @@ def _buy_alert(
             "periods_are": "15-minute bars, not trading days",
             "pool_stage_low": spell.stage_low,
             "pool_entered_on": spell.entered_on.isoformat(),
+            "blocked_by_market": blocked_by_market,
         },
         kline_context=[_intraday_snapshot(item) for item in bars[start : index + 1]],
     )
@@ -335,7 +341,10 @@ def _buy_alert(
     return Alert(
         id=f"{BUY_RULE_ID}:{spell.symbol}:{stamp}",
         rule_id=BUY_RULE_ID,
-        alert_type="buy",
+        alert_type="buy_suppressed" if blocked_by_market else "buy",
+        blocked_by_market=blocked_by_market,
+        block_reason="market" if blocked_by_market else None,
+        block_label=MARKET_BLOCK_LABEL if blocked_by_market else None,
         symbol=spell.symbol,
         name=spell.name,
         triggered_at=bar.end_time,
@@ -367,7 +376,7 @@ def _resolve_average(
                 symbol=params.average_price_symbol,
                 message=(
                     "The configured average-price symbol is not in the loaded dataset. "
-                    "That leg is unavailable, so the market is not 偏多 and buy alerts are suppressed. "
+                    "That leg is unavailable, so the market is not 好 and buy alerts are suppressed. "
                     "Pool entry still runs."
                 ),
             )
