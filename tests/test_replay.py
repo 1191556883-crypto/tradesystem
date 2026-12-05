@@ -1,6 +1,15 @@
 """Scanner-level coverage: filters, pool life, buy gating, regime, recompute."""
 
-from app.data.sample import build_sample_dataset
+from app.data.sample import (
+    HAPPY_BUY_SYMBOLS,
+    OUTSIDE_ZONE_SYMBOL,
+    RECENT_NEW_LOW_SYMBOL,
+    STAGE_LOW_EXIT_SYMBOL,
+    SUPPRESSED_BUY_SYMBOL,
+    TURNOVER_REJECT_SYMBOL,
+    build_sample_dataset,
+)
+from app.domain.calendar import inclusive_sessions
 from app.data.synthetic import (
     build_golden_cross_intraday,
     build_qualifying_daily,
@@ -49,17 +58,110 @@ def test_sample_universe_pool_and_buy_gating():
     dataset = build_sample_dataset()
     result = _scan(dataset)
     active = {member.symbol for member in result.pool if member.status == "active"}
-    assert active == {"000001.SZ", "300001.SZ", "512480.SH"}
-    blocked = {"688001.SH", "830799.BJ", "002003.SZ", "000004.SZ", "159001.SZ", "600000.SH", "000002.SZ"}
+    assert active == set(HAPPY_BUY_SYMBOLS) | {SUPPRESSED_BUY_SYMBOL}
+    blocked = {
+        "688001.SH",
+        "830799.BJ",
+        "002003.SZ",
+        "000004.SZ",
+        "159001.SZ",
+        TURNOVER_REJECT_SYMBOL,
+        "000002.SZ",
+        RECENT_NEW_LOW_SYMBOL,
+        OUTSIDE_ZONE_SYMBOL,
+    }
     assert active.isdisjoint(blocked)
     buy_symbols = {alert.symbol for alert in result.alerts if alert.alert_type == "buy"}
     observe_symbols = {alert.symbol for alert in result.alerts if alert.alert_type == "observe"}
-    assert buy_symbols == active
-    assert observe_symbols == active
+    assert buy_symbols == set(HAPPY_BUY_SYMBOLS)
+    assert observe_symbols == active | {STAGE_LOW_EXIT_SYMBOL}
     # 000002 carries a 15-minute golden cross and still must not buy: it never entered.
     weak = next(item for item in dataset.instruments if item.symbol == "000002.SZ")
     assert golden_cross_indexes([bar.close for bar in weak.intraday], 5, 20)
     assert "000002.SZ" not in buy_symbols
+
+
+def test_sample_keeps_three_buys_and_a_later_market_block():
+    dataset = build_sample_dataset()
+    result = _scan(dataset)
+    calendar = [bar.trade_date for bar in dataset.index_bars]
+    buys = [alert for alert in result.alerts if alert.alert_type == "buy"]
+    assert {alert.symbol for alert in buys} == set(HAPPY_BUY_SYMBOLS)
+    assert len(buys) == 3
+    assert len({alert.trade_date for alert in buys}) == 1
+    buy_day = buys[0].trade_date
+    for alert in buys:
+        assert alert.blocked_by_market is False
+        assert alert.block_reason is None
+        assert alert.block_label is None
+        _assert_regime_fields(alert.regime_snapshot, index_good=True, average_good=True)
+
+    suppressed = [alert for alert in result.alerts if alert.alert_type == "buy_suppressed"]
+    assert len(suppressed) == 1
+    assert result.suppressed_buy_alerts == 1
+    blocked = suppressed[0]
+    assert blocked.symbol == SUPPRESSED_BUY_SYMBOL
+    assert blocked.trade_date != buy_day
+    assert blocked.trade_date > buy_day
+    assert blocked.blocked_by_market is True
+    assert blocked.block_reason == "market"
+    assert blocked.block_label == "被市场条件拦住"
+    assert blocked.market_snapshot.timeframe == "15m"
+    assert blocked.market_snapshot.indicators["blocked_by_market"] is True
+    assert blocked.rule_id == "buy.v1.ma_golden_cross_15m"
+    _assert_regime_fields(blocked.regime_snapshot, index_good=False, average_good=True)
+    member = next(item for item in result.pool if item.symbol == SUPPRESSED_BUY_SYMBOL)
+    assert member.status == "active"
+    assert inclusive_sessions(calendar, member.entered_on, blocked.trade_date) <= 10
+    assert blocked.trade_date > member.entered_on
+    # The latest session is 好 again, so the three buys are not the current regime.
+    assert result.regime is not None
+    _assert_regime_fields(result.regime, index_good=True, average_good=True)
+    assert result.regime.index.as_of != blocked.trade_date
+
+
+def test_sample_shows_why_names_stay_out_and_who_breaks_the_stage_low():
+    dataset = build_sample_dataset()
+    result = _scan(dataset)
+    pool_symbols = {member.symbol for member in result.pool}
+    assert TURNOVER_REJECT_SYMBOL not in pool_symbols
+    assert RECENT_NEW_LOW_SYMBOL not in pool_symbols
+    assert OUTSIDE_ZONE_SYMBOL not in pool_symbols
+    by_symbol = {row.symbol: row for row in result.rejections}
+    assert SUPPRESSED_BUY_SYMBOL not in by_symbol
+    assert STAGE_LOW_EXIT_SYMBOL not in by_symbol
+
+    turnover = by_symbol[TURNOVER_REJECT_SYMBOL]
+    assert turnover.reasons == ["turnover_below"]
+    assert turnover.summary == "成交额均值低于门槛"
+    assert turnover.detail["average_turnover"] < turnover.detail["min_avg_turnover"]
+    assert turnover.detail["below_threshold"] is True
+
+    recent = by_symbol[RECENT_NEW_LOW_SYMBOL]
+    assert recent.reasons == ["recent_new_low"]
+    assert recent.summary == "近端仍在创新低"
+    assert recent.detail["recent_new_low"] is True
+    assert recent.detail["checks"]["no_recent_new_low"] is False
+    assert recent.detail["no_new_low_days"] == 3
+
+    zone = by_symbol[OUTSIDE_ZONE_SYMBOL]
+    assert zone.reasons == ["bottom_zone"]
+    assert zone.summary == "放量不在底部区间"
+    assert zone.detail["checks"]["bottom_zone"] is False
+    assert zone.detail["checks"]["bottom_day_volume"] is True
+    assert zone.detail["volume_expanded_outside_zone"] is True
+
+    exited = next(member for member in result.pool if member.symbol == STAGE_LOW_EXIT_SYMBOL)
+    assert exited.status == "exited_stage_low"
+    assert exited.exit_reason == "close_below_stage_low"
+    assert exited.exit_close is not None
+    assert exited.exit_close < exited.stage_low
+    assert exited.exited_on is not None
+    assert any(alert.alert_type == "observe" and alert.symbol == STAGE_LOW_EXIT_SYMBOL for alert in result.alerts)
+    assert not any(alert.alert_type == "buy" and alert.symbol == STAGE_LOW_EXIT_SYMBOL for alert in result.alerts)
+    assert not any(
+        alert.alert_type == "buy_suppressed" and alert.symbol == STAGE_LOW_EXIT_SYMBOL for alert in result.alerts
+    )
 
 
 def test_alerts_carry_rule_market_param_and_regime_snapshots():

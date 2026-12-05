@@ -82,9 +82,9 @@ class RuleParams(BaseModel):
     rsi_period: int = Field(14, ge=2)
     rsi_threshold: float = Field(
         30,
-        ge=0,
+        gt=0,
         le=100,
-        description="Entry-day RSI must be strictly below this value and higher than the previous session.",
+        description="Entry-day RSI must be strictly below this value and higher than the previous session. The threshold itself must be greater than 0.",
     )
     bias_ma_period: int = Field(
         20,
@@ -134,7 +134,7 @@ class RuleParams(BaseModel):
     @model_validator(mode="after")
     def _check_relations(self) -> RuleParams:
         if self.buy_fast_period >= self.buy_slow_period:
-            raise ValueError("buy_fast_period must be shorter than buy_slow_period")
+            raise ValueError("buy_slow_period must be greater than buy_fast_period")
         if self.average_price_mode == "symbol" and not self.average_price_symbol:
             raise ValueError("average_price_symbol is required when average_price_mode is symbol")
         object.__setattr__(self, "tech_etfs", [canonical_symbol(item) for item in self.tech_etfs])
@@ -168,7 +168,7 @@ class RuleParamsPatch(BaseModel):
     new_low_lookback: int | None = Field(None, ge=1)
     no_new_low_days: int | None = Field(None, ge=1)
     rsi_period: int | None = Field(None, ge=2)
-    rsi_threshold: float | None = Field(None, ge=0, le=100)
+    rsi_threshold: float | None = Field(None, gt=0, le=100)
     bias_ma_period: int | None = Field(None, ge=2)
     pool_ttl_trading_days: int | None = Field(None, ge=1)
     buy_fast_period: int | None = Field(None, ge=1)
@@ -318,6 +318,7 @@ class PoolMember(BaseModel):
     last_active_on: date | None = None
     exited_on: date | None = None
     exit_reason: str | None = None
+    exit_close: float | None = None
     stage_low: float
     entry_close: float
     trading_days_in_pool: int = 0
@@ -348,6 +349,22 @@ class MarketDataset(BaseModel):
     warnings: list[DataWarning] = Field(default_factory=list)
 
 
+class EntryRejection(BaseModel):
+    """Why an eligible name did not enter the observe pool on the session that was judged.
+
+    Names that did enter are pool rows, including a spell that later exits.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str
+    trade_date: date
+    reasons: list[str]
+    summary: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
 class ScanResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -362,6 +379,7 @@ class ScanResult(BaseModel):
     suppressed_buy_alerts: int = 0
     warnings: list[DataWarning]
     latest_day_rejections: dict[str, int]
+    rejections: list[EntryRejection] = Field(default_factory=list)
     regime: RegimeSnapshot | None = None
     pool: list[PoolMember]
     alerts: list[Alert]

@@ -4,16 +4,44 @@ The prices are not real A-share history. They exist so a workbench can list a
 pool, open alerts, and edit parameters. Symbols that should be excluded (STAR,
 Beijing, ST, suspended, illiquid, an ETF that is not on the allow-list) are
 included on purpose.
+
+The three happy-path names still print one 15-minute golden cross on the
+session after they enter, while both 上证综指 and the equal-weight average are
+好. A later session, still inside the 10-trading-day pool TTL, dips only the
+index below its MA. One name that is still in the pool crosses there and is
+kept as ``buy_suppressed``. The last session is 好 again, so the latest regime
+stays risk-on and the three buys are not flipped.
+
+The same book also holds names that must not enter, and one name that enters
+and then leaves because its close breaks the stage low stored at entry.
 """
 
 from __future__ import annotations
 
+from datetime import date
+
 from app.data.synthetic import (
+    BuiltSeries,
     build_golden_cross_intraday,
     build_qualifying_daily,
     build_trend_daily,
 )
-from app.domain.models import Instrument, MarketDataset, RuleParams
+from app.domain.models import DailyBar, Instrument, MarketDataset, RuleParams
+
+# Names the default sample is built around. Tests and the README share these.
+HAPPY_BUY_SYMBOLS = ("000001.SZ", "300001.SZ", "512480.SH")
+SUPPRESSED_BUY_SYMBOL = "601318.SH"
+STAGE_LOW_EXIT_SYMBOL = "000008.SZ"
+TURNOVER_REJECT_SYMBOL = "600000.SH"
+RECENT_NEW_LOW_SYMBOL = "000009.SZ"
+OUTSIDE_ZONE_SYMBOL = "600009.SH"
+
+# Sessions after the observe signal. The happy-path cross is the next session.
+# The stage-low break is the session after that. The index is not 好 on the
+# session after the break, still inside the default 10-trading-day TTL.
+_HAPPY_CROSS_OFFSET = 1
+_STAGE_BREAK_OFFSET = 2
+_BLOCKED_CROSS_OFFSET = 3
 
 
 class SampleProvider:
@@ -36,9 +64,23 @@ class SampleProvider:
 def build_sample_dataset() -> MarketDataset:
     qualified = build_qualifying_daily()
     dates = qualified.dates
-    cross_date = dates[qualified.signal_index + 1]
-    warmup = [dates[qualified.signal_index - 1], dates[qualified.signal_index]]
-    intraday = build_golden_cross_intraday(warmup_dates=warmup, cross_date=cross_date, base_price=10.0)
+    signal = qualified.signal_index
+    happy_cross = dates[signal + _HAPPY_CROSS_OFFSET]
+    blocked_cross = dates[signal + _BLOCKED_CROSS_OFFSET]
+    warmup = [dates[signal - 1], dates[signal]]
+    intraday = build_golden_cross_intraday(warmup_dates=warmup, cross_date=happy_cross, base_price=10.0)
+    # Flat through the 好 session, then one cross on the later soft index session.
+    blocked_intraday = build_golden_cross_intraday(
+        warmup_dates=[dates[signal + _HAPPY_CROSS_OFFSET], dates[signal + _STAGE_BREAK_OFFSET]],
+        cross_date=blocked_cross,
+        base_price=10.0,
+    )
+    flat_intraday = build_golden_cross_intraday(
+        warmup_dates=warmup,
+        cross_date=happy_cross,
+        base_price=10.0,
+        jump=1.0,
+    )
 
     def qualifying(symbol: str, name: str, **kwargs) -> Instrument:
         series = build_qualifying_daily(**kwargs) if kwargs else qualified
@@ -73,12 +115,37 @@ def build_sample_dataset() -> MarketDataset:
             start=1,
         )
     )
+    main, chinext, etf = HAPPY_BUY_SYMBOLS
+    start = dates[0]
+    length = len(dates)
     instruments = [
-        qualifying("000001.SZ", "样例主线"),
-        qualifying("300001.SZ", "样例创业板"),
-        qualifying("512480.SH", "样例半导体ETF"),
+        qualifying(main, "样例主线"),
+        qualifying(chinext, "样例创业板"),
+        qualifying(etf, "样例半导体ETF"),
+        Instrument(
+            symbol=SUPPRESSED_BUY_SYMBOL,
+            name="样例市场拦截",
+            daily=[bar.model_copy() for bar in qualified.bars],
+            intraday=[bar.model_copy() for bar in blocked_intraday],
+        ),
+        Instrument(
+            symbol=STAGE_LOW_EXIT_SYMBOL,
+            name="样例跌破阶段低点",
+            daily=_stage_break_bars(qualified),
+            intraday=[bar.model_copy() for bar in flat_intraday],
+        ),
         qualifying("000002.SZ", "样例量能不足", spike_volume=1_200_000),
-        qualifying("600000.SH", "样例成交额不足", amount=10_000_000),
+        qualifying(TURNOVER_REJECT_SYMBOL, "样例成交额不足", amount=10_000_000),
+        Instrument(
+            symbol=RECENT_NEW_LOW_SYMBOL,
+            name="样例近端创新低",
+            daily=_recent_new_low_bars(length, start),
+        ),
+        Instrument(
+            symbol=OUTSIDE_ZONE_SYMBOL,
+            name="样例放量不在底部",
+            daily=_outside_zone_bars(length, start),
+        ),
         qualifying("688001.SH", "样例科创"),
         qualifying("830799.BJ", "样例北交"),
         qualifying("002003.SZ", "*ST样例"),
@@ -91,17 +158,117 @@ def build_sample_dataset() -> MarketDataset:
         qualifying("159001.SZ", "样例名单外ETF"),
         *background,
     ]
-    # The three names that can enter share one intraday path. Excluded names
-    # keep the same bars so tests can prove the filter, not the pattern, stopped them.
-    # 159001 and the weak names also carry the cross; they must still not buy
-    # because they never enter the pool.
+    symbols = [item.symbol for item in instruments]
+    duplicates = sorted({symbol for symbol in symbols if symbols.count(symbol) > 1})
+    if duplicates:
+        raise RuntimeError(f"Sample book has duplicate symbols: {duplicates}")
+    # The three names that can buy on the 好 session share one intraday path.
+    # Excluded names keep the same bars so tests can prove the filter, not the
+    # pattern, stopped them. 159001 and the weak names also carry the cross;
+    # they must still not buy because they never enter the pool.
+    # 601318.SH crosses only on the later soft index session. 000008.SZ has no
+    # cross; its daily close breaks the entry stage low and it leaves the pool.
     return MarketDataset(
         instruments=instruments,
         index_symbol="000001.SH",
-        index_bars=build_trend_daily(dates, start_price=3500, drift=0.002),
+        index_bars=_index_with_soft_session(dates, signal + _BLOCKED_CROSS_OFFSET),
         average_price=None,
         warnings=[],
     )
 
 
-__all__ = ["SampleProvider", "build_sample_dataset"]
+def _copied(built: BuiltSeries) -> list[DailyBar]:
+    return [bar.model_copy() for bar in built.bars]
+
+
+def _recent_new_low_bars(n: int, start: date) -> list[DailyBar]:
+    """Qualifying path whose last session prints a fresh N-day low.
+
+    The close stays inside the bottom zone and the volume spike is unchanged,
+    so the only failed entry check on that session is ``recent_new_low``.
+    """
+    built = build_qualifying_daily(n=n, signal_index=n - 1, start=start)
+    stage = built.stage_low
+    bars = _copied(built)
+    bars[built.signal_index] = bars[built.signal_index].model_copy(
+        update={
+            "low": stage * 0.999,
+            "open": stage * 1.096,
+            "close": stage * 1.097,
+            "high": stage * 1.098,
+        }
+    )
+    return bars
+
+
+def _outside_zone_bars(n: int, start: date) -> list[DailyBar]:
+    """Qualifying path whose last session is a volume-up day above the zone.
+
+    Volume stays at the spike. The close sits strictly above
+    ``stage_low * 1.10``, so entry fails ``bottom_zone`` only.
+    """
+    built = build_qualifying_daily(n=n, signal_index=n - 1, start=start)
+    bars = _copied(built)
+    bar = bars[built.signal_index]
+    close = built.stage_low * 1.10 + 0.05
+    bars[built.signal_index] = bar.model_copy(update={"close": close, "high": max(bar.high, close)})
+    return bars
+
+
+def _stage_break_bars(built: BuiltSeries) -> list[DailyBar]:
+    """Same entry as the happy path, then a later close strictly under the stage low."""
+    bars = _copied(built)
+    exit_index = built.signal_index + _STAGE_BREAK_OFFSET
+    stage = built.stage_low
+    close = stage * 0.98
+    bars[exit_index] = bars[exit_index].model_copy(
+        update={
+            "open": stage * 0.995,
+            "high": max(stage * 0.997, stage * 0.995, close),
+            "low": min(stage * 0.90, close),
+            "close": close,
+        }
+    )
+    return bars
+
+
+def _index_with_soft_session(dates: list[date], soft_index: int) -> list[DailyBar]:
+    """Uptrend 上证综指, with one later session pulled strictly below its MA.
+
+    The happy-path cross session and the final session are left on the uptrend
+    so both stay 好. Only ``soft_index`` is not 好. The MA length is the
+    default ``regime_ma_period``.
+    """
+    bars = build_trend_daily(dates, start_price=3500, drift=0.002)
+    return _pull_close_below_prior_mean(bars, soft_index, RuleParams().regime_ma_period)
+
+
+def _pull_close_below_prior_mean(bars: list[DailyBar], index: int, period: int) -> list[DailyBar]:
+    """Set one close strictly below the MA that includes that close.
+
+    好 includes an exact touch (``close >= MA``), so the close has to sit
+    under the mean of the previous ``period - 1`` closes.
+    """
+    if period < 2 or index < period - 1:
+        raise ValueError("soft session needs a full MA window behind it")
+    previous = [bars[cursor].close for cursor in range(index - (period - 1), index)]
+    ceiling = sum(previous) / len(previous)
+    close = ceiling * 0.97
+    open_ = close * 1.002
+    high = max(open_, close) * 1.001
+    low = min(open_, close) * 0.999
+    copied = [bar.model_copy() for bar in bars]
+    copied[index] = copied[index].model_copy(update={"open": open_, "high": high, "low": low, "close": close})
+    return copied
+
+
+__all__ = [
+    "HAPPY_BUY_SYMBOLS",
+    "OUTSIDE_ZONE_SYMBOL",
+    "RECENT_NEW_LOW_SYMBOL",
+    "STAGE_LOW_EXIT_SYMBOL",
+    "SUPPRESSED_BUY_SYMBOL",
+    "TURNOVER_REJECT_SYMBOL",
+    "SampleProvider",
+    "build_sample_dataset",
+]

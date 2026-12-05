@@ -20,7 +20,32 @@ python -m app
 
 The service listens on `http://127.0.0.1:8741`. Interactive docs are at `http://127.0.0.1:8741/docs`.
 
-Sample mode scans once on startup. After that, `GET /api/pool` returns three active names from the synthetic book: `000001.SZ`, `300001.SZ` (ChiNext is allowed), and `512480.SH` (on the default tech-ETF list). The sample 上证综指 series and the equal-weight average are both 好, so each of those names also has one observe alert and one 15-minute buy alert. Extra rising names are in the book only to keep that average 好; they do not enter the pool. STAR, Beijing, ST, halted, illiquid, and off-list ETF names stay out.
+Sample mode scans once on startup. No restart, env flag, or parameter switch is required to see the cases below. Prices are not market history. Extra rising names are in the book only to keep the equal-weight average 好; they do not enter the pool. STAR, Beijing, ST, halted, and off-list ETF names stay out.
+
+The latest session is 好 on both series, so `GET /api/regime` stays risk-on. The blocked buy is an earlier session inside the same pool spell.
+
+### Sample cases
+
+| Case | Symbol | How to see it |
+| --- | --- | --- |
+| 开通路径. One observe alert and one 15-minute buy. The cross session has both series 好. | `000001.SZ`, `300001.SZ`, `512480.SH` | `GET /api/alerts?type=buy`. Active pool: `GET /api/pool` (also includes `601318.SH`). |
+| Market-blocked buy. Still in the pool. A later 15-minute golden cross, inside the 10-trading-day TTL, while 上证综指 (`000001.SH`) is not 好 and the equal-weight average still is. | `601318.SH` 样例市场拦截 | `GET /api/alerts?type=buy_suppressed` and `GET /api/alerts?type=all`. `blocked_by_market` is true, `block_reason` is `market`, `block_label` is `被市场条件拦住`. Both series are on the alert (`close`, `ma`, `good`). `GET /api/alerts?type=buy&symbol=601318.SH` is empty. 15-minute bars: `GET /api/charts/601318.SH/15m`. |
+| 成交额均值低于门槛. Does not enter. | `600000.SH` 样例成交额不足 | `GET /api/rejections?symbol=600000.SH`. `reasons` contains `turnover_below`. `detail.average_turnover` is below `detail.min_avg_turnover`. Not in `GET /api/pool?status=all`. |
+| 近端仍在创新低. A fresh N-day low inside the last `no_new_low_days` sessions (default 3). Does not enter. | `000009.SZ` 样例近端创新低 | `GET /api/rejections?symbol=000009.SZ`. `reasons` contains `recent_new_low`. `detail.recent_new_low` is true and `detail.no_new_low_days` is 3. Daily bars: `GET /api/charts/000009.SZ/daily`. |
+| 放量不在底部区间. Volume-up day whose close is above the bottom zone. Does not enter. | `600009.SH` 样例放量不在底部 | `GET /api/rejections?symbol=600009.SH`. `reasons` contains `bottom_zone`. `detail.volume_expanded_outside_zone` is true. Daily bars: `GET /api/charts/600009.SH/daily`. |
+| Left the pool because the close broke the stage low stored at entry. | `000008.SZ` 样例跌破阶段低点 | `GET /api/pool?status=exited_stage_low` (also `status=all`). `status` is `exited_stage_low`, `exit_reason` is `close_below_stage_low`, and `exit_close` is strictly below `stage_low`. It still has an observe alert: `GET /api/alerts?type=observe&symbol=000008.SZ`. It has no buy. Daily bars: `GET /api/charts/000008.SZ/daily`. |
+
+`GET /api/rejections` lists every eligible name that never entered, with `reasons`, `summary`, and `detail`. Pass `symbol` to read one name. A name that entered and later exited is a pool row, not a rejection.
+
+```bash
+curl -s 'http://127.0.0.1:8741/api/alerts?type=buy'
+curl -s 'http://127.0.0.1:8741/api/alerts?type=buy_suppressed'
+curl -s 'http://127.0.0.1:8741/api/alerts?type=all'
+curl -s 'http://127.0.0.1:8741/api/rejections?symbol=600000.SH'
+curl -s 'http://127.0.0.1:8741/api/rejections?symbol=000009.SZ'
+curl -s 'http://127.0.0.1:8741/api/rejections?symbol=600009.SH'
+curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
+```
 
 ## Configure the process
 
@@ -39,6 +64,8 @@ Sample mode scans once on startup. After that, `GET /api/pool` returns three act
 | `AKSHARE_RETRIES` | `2` | Extra attempts after a failed call |
 
 Rule thresholds are not environment variables. Read them with `GET /api/params` and change them with `PUT /api/params`. A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
+
+`rsi_threshold` must be greater than 0. `0` and any negative value are rejected. `buy_slow_period` must be greater than `buy_fast_period` (both 5 is rejected). Either mistake is HTTP 422 with a validation message, not a 500, and the stored parameters stay as they were.
 
 ```bash
 curl -s http://127.0.0.1:8741/api/params
@@ -65,6 +92,7 @@ CORS is open so a separate workbench can call this from another origin. Nothing 
 | `PUT` | `/api/params` | Partial update, then recompute |
 | `GET` | `/api/pool?status=active` | Pool spells. `status` is `active`, `expired`, `exited_stage_low`, or `all` |
 | `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, `buy_suppressed`, or `all`. Optional `symbol`, `limit`, `offset` |
+| `GET` | `/api/rejections` | Names that never entered the pool, with `reasons`, `summary`, and `detail`. Optional `symbol` |
 | `POST` | `/api/scan` | Run the daily pass and the 15-minute pass. Body: `{"refresh": false}` |
 | `GET` | `/api/regime` | Latest reference snapshot for 上证综指 and the average price |
 | `GET` | `/api/charts/{symbol}/daily` | Daily bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
@@ -141,7 +169,7 @@ Chart reads use the same `rsi_period` as the observe rule unless the request pas
 
 ## Data sources and missing data
 
-`DATA_SOURCE=sample` builds a weekday calendar (not the real exchange calendar) and a hand-made price path that completes the observe pattern, plus a 15-minute path with one 5/20 cross on the next session. Prices are not market history.
+`DATA_SOURCE=sample` builds a weekday calendar (not the real exchange calendar) and hand-made price paths. The three happy-path names complete the observe pattern and print one 5/20 cross on the next session, while both series are 好. `601318.SH` crosses on a later session inside the pool TTL, after 上证综指 has been pulled below its MA. `000008.SZ` enters and then closes under its entry stage low. `600000.SH`, `000009.SZ`, and `600009.SH` never enter; `GET /api/rejections` says why. Prices are not market history. The soft index session is calibrated for the default `regime_ma_period` of 20.
 
 `DATA_SOURCE=akshare` uses the current AkShare endpoints:
 

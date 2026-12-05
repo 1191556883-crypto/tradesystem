@@ -30,6 +30,7 @@ def test_close_equal_to_stage_low_stays_break_below_exits():
     assert spell.status == "exited_stage_low"
     assert spell.exit_reason == "close_below_stage_low"
     assert spell.exited_on == dates[4]
+    assert spell.exit_close == 9.99
 
 
 def test_buy_window_follows_membership_not_a_later_cross():
