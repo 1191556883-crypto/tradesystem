@@ -1,9 +1,16 @@
-"""Replay daily entry/exit and 15-minute buy alerts from a loaded dataset.
+"""Replay daily entry/exit, 15-minute buy alerts, and next-day sell alerts.
 
 Changing parameters and running this again is the recompute. Regime snapshots
 are attached to pool rows and to every alert. They do not decide observe-pool
-entry. A buy alert is emitted only when both series are 好; otherwise the
-cross is kept and marked blocked by the market.
+entry. A buy alert is emitted only inside the afternoon window, and only when
+both series are 好 at that moment. A cross outside the window is kept and
+marked blocked by time. A cross inside the window while either series is not
+好 is kept and marked blocked by the market. A morning cross that is still in
+effect at the first in-window bar is carried forward to that bar.
+
+Sell alerts are reminders. They are emitted only for a recorded taken buy
+whose next session is in floating profit. Recording a buy does not submit an
+order.
 """
 
 from __future__ import annotations
@@ -13,10 +20,12 @@ from datetime import date, datetime
 from typing import Any, Callable
 
 from app.data.average_price import EQUAL_WEIGHT_DETAIL, EQUAL_WEIGHT_SOURCE, build_equal_weight
-from app.domain.buy import buy_crosses_for_spell
+from app.domain.buy import CarryForwardBuy, MovingAverageCross, plan_buy_signals
 from app.domain.calendar import session_close, shift_sessions
 from app.domain.models import (
     MARKET_BLOCK_LABEL,
+    TIME_BLOCK_LABEL,
+    AfternoonRally,
     Alert,
     AveragePriceSeries,
     BarSnapshot,
@@ -27,11 +36,15 @@ from app.domain.models import (
     Instrument,
     MarketDataset,
     MarketSnapshot,
+    NextDayPnL,
     PoolMember,
     RegimeSnapshot,
     RuleParams,
     ScanResult,
+    TakenBuy,
 )
+from app.domain.rally import measure_afternoon_rally
+from app.domain.sell import evaluate_taken_buy
 from app.domain.observe import evaluate_observe_entry
 from app.domain.pool import PoolBook, annotate_tenure
 from app.domain.regime import build_regime_snapshot, market_is_risk_on
@@ -51,6 +64,7 @@ def run_replay(
     intraday: dict[str, list[IntradayBar]] | None = None,
     load_intraday: IntradayLoader | None = None,
     now: datetime | None = None,
+    taken_buys: list[TakenBuy] | None = None,
 ) -> ScanResult:
     warnings = list(dataset.warnings)
     param_snapshot = params.model_dump(mode="json")
@@ -200,6 +214,7 @@ def run_replay(
             if bars:
                 intraday_map[symbol] = bars
 
+    index_intraday = list(dataset.index_intraday)
     for spell in book.spells:
         bars = intraday_map.get(spell.symbol) or []
         if not bars:
@@ -214,24 +229,71 @@ def run_replay(
                 )
             )
             continue
-        for index, fast_prev, slow_prev, fast_now, slow_now in buy_crosses_for_spell(spell, bars, params):
-            bar = bars[index]
-            regime = regime_on(bar.end_time.date())
-            alert = _buy_alert(
+        before, inside, after, carries = plan_buy_signals(spell, bars, params)
+        for hit in before + after:
+            _store_buy(
+                alerts,
                 spell,
-                bar,
                 bars,
-                index,
-                fast_prev,
-                slow_prev,
-                fast_now,
-                slow_now,
+                hit.index,
+                hit,
+                param_snapshot,
+                regime_on(bars[hit.index].end_time.date()),
+                params,
+                index_intraday,
+                dataset.index_symbol,
+                blocked_by_time=True,
+            )
+        for hit in inside:
+            regime = regime_on(bars[hit.index].end_time.date())
+            _store_buy(
+                alerts,
+                spell,
+                bars,
+                hit.index,
+                hit,
                 param_snapshot,
                 regime,
                 params,
+                index_intraday,
+                dataset.index_symbol,
                 blocked_by_market=not market_is_risk_on(regime),
             )
-            alerts[alert.id] = alert
+        for carry in carries:
+            regime = regime_on(bars[carry.index].end_time.date())
+            _store_buy(
+                alerts,
+                spell,
+                bars,
+                carry.index,
+                carry,
+                param_snapshot,
+                regime,
+                params,
+                index_intraday,
+                dataset.index_symbol,
+                blocked_by_market=not market_is_risk_on(regime),
+                carry=carry,
+            )
+
+    by_symbol = {
+        instrument.symbol: instrument.model_copy(update={"intraday": intraday_map.get(instrument.symbol) or []})
+        for instrument, _kind in included
+    }
+    positions: list[NextDayPnL] = []
+    for position in taken_buys or []:
+        instrument = by_symbol.get(position.symbol)
+        view, sell = evaluate_taken_buy(
+            position,
+            calendar=calendar,
+            instrument=instrument,
+            params=params,
+            param_snapshot=param_snapshot,
+            regime_for=regime_on,
+        )
+        positions.append(view)
+        if sell is not None:
+            alerts[sell.id] = sell
 
     as_of = calendar[-1]
     for spell in book.spells:
@@ -255,12 +317,14 @@ def run_replay(
         observe_alerts=sum(1 for item in ordered_alerts if item.alert_type == "observe"),
         buy_alerts=sum(1 for item in ordered_alerts if item.alert_type == "buy"),
         suppressed_buy_alerts=sum(1 for item in ordered_alerts if item.alert_type == "buy_suppressed"),
+        sell_alerts=sum(1 for item in ordered_alerts if item.alert_type == "sell"),
         warnings=warnings,
         latest_day_rejections=dict(rejections),
         rejections=rejection_rows,
         regime=regime_on(as_of),
         pool=pool,
         alerts=ordered_alerts,
+        positions=positions,
     )
 
 
@@ -316,6 +380,52 @@ def _enter(
     )
 
 
+def _store_buy(
+    alerts: dict[str, Alert],
+    spell: PoolMember,
+    bars: list[IntradayBar],
+    index: int,
+    hit: MovingAverageCross | CarryForwardBuy,
+    param_snapshot: dict[str, Any],
+    regime: RegimeSnapshot,
+    params: RuleParams,
+    index_intraday: list[IntradayBar],
+    index_symbol: str,
+    *,
+    blocked_by_market: bool = False,
+    blocked_by_time: bool = False,
+    carry: CarryForwardBuy | None = None,
+) -> None:
+    bar = bars[index]
+    rally = measure_afternoon_rally(
+        stock_bars=bars,
+        index_bars=index_intraday,
+        index_series_symbol=index_symbol,
+        trigger_time=bar.end_time,
+        trigger_price=bar.close,
+        params=params,
+    )
+    alert = _buy_alert(
+        spell,
+        bar,
+        bars,
+        index,
+        hit.fast_prev,
+        hit.slow_prev,
+        hit.fast_now,
+        hit.slow_now,
+        param_snapshot,
+        regime,
+        params,
+        blocked_by_market=blocked_by_market,
+        blocked_by_time=blocked_by_time,
+        carry=carry,
+        rally=rally,
+        cross_time=None if carry is None else bars[carry.cross_index].end_time,
+    )
+    alerts[alert.id] = alert
+
+
 def _buy_alert(
     spell: PoolMember,
     bar: IntradayBar,
@@ -329,8 +439,26 @@ def _buy_alert(
     regime: RegimeSnapshot,
     params: RuleParams,
     blocked_by_market: bool = False,
+    blocked_by_time: bool = False,
+    carry: CarryForwardBuy | None = None,
+    rally: AfternoonRally | None = None,
+    cross_time: datetime | None = None,
 ) -> Alert:
     start = max(0, index - 39)
+    carry_forward = carry is not None
+    if blocked_by_time:
+        alert_type = "buy_suppressed"
+        block_reason = "time"
+        block_label = TIME_BLOCK_LABEL
+    elif blocked_by_market:
+        alert_type = "buy_suppressed"
+        block_reason = "market"
+        block_label = MARKET_BLOCK_LABEL
+    else:
+        alert_type = "buy"
+        block_reason = None
+        block_label = None
+    rally_payload = None if rally is None else rally.model_dump(mode="json")
     snapshot = MarketSnapshot(
         timeframe="15m",
         trigger_bar=_intraday_snapshot(bar),
@@ -346,17 +474,25 @@ def _buy_alert(
             "pool_stage_low": spell.stage_low,
             "pool_entered_on": spell.entered_on.isoformat(),
             "blocked_by_market": blocked_by_market,
+            "blocked_by_time": blocked_by_time,
+            "carry_forward": carry_forward,
+            "cross_at": None if cross_time is None else cross_time.isoformat(timespec="minutes"),
+            "buy_window_start": params.buy_window_start,
+            "buy_window_end": params.buy_window_end,
+            "afternoon_rally": rally_payload,
         },
         kline_context=[_intraday_snapshot(item) for item in bars[start : index + 1]],
     )
     stamp = bar.end_time.isoformat(timespec="minutes")
+    suffix = ":time" if blocked_by_time else (":carry" if carry_forward else "")
     return Alert(
-        id=f"{BUY_RULE_ID}:{spell.symbol}:{stamp}",
+        id=f"{BUY_RULE_ID}:{spell.symbol}:{stamp}{suffix}",
         rule_id=BUY_RULE_ID,
-        alert_type="buy_suppressed" if blocked_by_market else "buy",
+        alert_type=alert_type,
         blocked_by_market=blocked_by_market,
-        block_reason="market" if blocked_by_market else None,
-        block_label=MARKET_BLOCK_LABEL if blocked_by_market else None,
+        blocked_by_time=blocked_by_time,
+        block_reason=block_reason,
+        block_label=block_label,
         symbol=spell.symbol,
         name=spell.name,
         triggered_at=bar.end_time,
@@ -364,6 +500,7 @@ def _buy_alert(
         market_snapshot=snapshot,
         param_snapshot=param_snapshot,
         regime_snapshot=regime,
+        afternoon_rally=rally,
     )
 
 

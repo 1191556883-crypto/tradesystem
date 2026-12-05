@@ -1,8 +1,8 @@
 # A-share discipline alerts
 
-A small HTTP service that watches Shanghai and Shenzhen names and tells you when your own rules say **observe** or **buy**. It never places an order. There is no broker client, no exchange trading adapter, and no order route. Sell rules are out of scope for V1.
+A small HTTP service that watches Shanghai and Shenzhen names and tells you when your own rules say **observe**, **buy**, or **sell**. It never places an order. There is no broker client, no exchange trading adapter, and no order route. `orders_enabled` stays `false`. A sell alert is a profit-taking reminder for a buy the user recorded; it is not an instruction the service acts on.
 
-上证综指 (`000001.SH`) and the equal-weight A-share average are attached to every pool row, every alert, and every buy the market suppressed. They do not decide who enters the observe pool. A buy alert also requires both series to be 好 on that session. A 15-minute golden cross while either series is not 好 is kept, with `blocked_by_market`, so the workbench can show 被市场条件拦住.
+上证综指 (`000001.SH`) and the equal-weight A-share average are attached to every pool row, every alert, and every buy the market suppressed. They do not decide who enters the observe pool. A buy alert also requires both series to be 好 at the moment the buy would be emitted. A 15-minute golden cross while either series is not 好 is kept, with `blocked_by_market`, so the workbench can show 被市场条件拦住. A golden cross outside the afternoon buy window is kept the same way, with `blocked_by_time` and 被时间条件拦住.
 
 The default process loads a built-in synthetic book so it runs with no network and no credentials. Point `DATA_SOURCE` at AkShare when you want live bars.
 
@@ -22,14 +22,17 @@ The service listens on `http://127.0.0.1:8741`. Interactive docs are at `http://
 
 Sample mode scans once on startup. No restart, env flag, or parameter switch is required to see the cases below. Prices are not market history. Extra rising names are in the book only to keep the equal-weight average 好; they do not enter the pool. STAR, Beijing, ST, halted, and off-list ETF names stay out.
 
-The latest session is 好 on both series, so `GET /api/regime` stays risk-on. The blocked buy is an earlier session inside the same pool spell.
+The latest session is 好 on both series, so `GET /api/regime` stays risk-on. The market-blocked buy is an earlier session inside the same pool spell. No sell alert is present until a taken buy is recorded.
+
+`300001.SZ` and `512480.SH` cross MA5 above MA20 on the 13:15 bar, inside the default window. Their 午后涨幅 from the 11:30 close is 20%, so the buy is marked 已大涨 and is still emitted. `000001.SZ` crosses at 09:45. That cross is stored as 被时间条件拦住. The fast average is still above the slow average at 13:15, so the buy is carried forward to that bar and marked 未大涨, because the price was already at the jumped level by the morning close. The sample index 15-minute bars lift 0.4% in the afternoon, under the 1% flag. The next session's 15-minute close is 3% above the jumped price. Recording a taken buy for one of these names then produces a sell alert and a positive 次日盈亏. Clearing the record removes the sell.
 
 ### Sample cases
 
 | Case | Symbol | How to see it |
 | --- | --- | --- |
-| 开通路径. One observe alert and one 15-minute buy. The cross session has both series 好. | `000001.SZ`, `300001.SZ`, `512480.SH` | `GET /api/alerts?type=buy`. Active pool: `GET /api/pool` (also includes `601318.SH`). |
-| Market-blocked buy. Still in the pool. A later 15-minute golden cross, inside the 10-trading-day TTL, while 上证综指 (`000001.SH`) is not 好 and the equal-weight average still is. | `601318.SH` 样例市场拦截 | `GET /api/alerts?type=buy_suppressed` and `GET /api/alerts?type=all`. `blocked_by_market` is true, `block_reason` is `market`, `block_label` is `被市场条件拦住`. Both series are on the alert (`close`, `ma`, `good`). `GET /api/alerts?type=buy&symbol=601318.SH` is empty. 15-minute bars: `GET /api/charts/601318.SH/15m`. |
+| 开通路径. One observe alert and one 15-minute buy. The cross session has both series 好. | `000001.SZ`, `300001.SZ`, `512480.SH` | `GET /api/alerts?type=buy`. Active pool: `GET /api/pool` (also includes `601318.SH`). `000001.SZ` is the carry-forward buy at 13:15, marked 未大涨, with a separate 被时间条件拦住 record for the 09:45 cross. The other two cross at 13:15 and are marked 已大涨. |
+| Market-blocked buy. Still in the pool. A later 15-minute golden cross, inside the afternoon window and the 10-trading-day TTL, while 上证综指 (`000001.SH`) is not 好 and the equal-weight average still is. | `601318.SH` 样例市场拦截 | `GET /api/alerts?type=buy_suppressed` and `GET /api/alerts?type=all`. `blocked_by_market` is true, `block_reason` is `market`, `block_label` is `被市场条件拦住`. Both series are on the alert (`close`, `ma`, `good`). `GET /api/alerts?type=buy&symbol=601318.SH` is empty. 15-minute bars: `GET /api/charts/601318.SH/15m`. |
+| Morning cross outside the buy window. | `000001.SZ` | Same `buy_suppressed` list. `blocked_by_time` is true, `block_reason` is `time`, `block_label` is `被时间条件拦住`. The buy itself is the later carry-forward. |
 | 成交额均值低于门槛. Does not enter. | `600000.SH` 样例成交额不足 | `GET /api/rejections?symbol=600000.SH`. `reasons` contains `turnover_below`. `detail.average_turnover` is below `detail.min_avg_turnover`. Not in `GET /api/pool?status=all`. |
 | 近端仍在创新低. A fresh N-day low inside the last `no_new_low_days` sessions (default 3). Does not enter. | `000009.SZ` 样例近端创新低 | `GET /api/rejections?symbol=000009.SZ`. `reasons` contains `recent_new_low`. `detail.recent_new_low` is true and `detail.no_new_low_days` is 3. Daily bars: `GET /api/charts/000009.SZ/daily`. |
 | 放量不在底部区间. Volume-up day whose close is above the bottom zone. Does not enter. | `600009.SH` 样例放量不在底部 | `GET /api/rejections?symbol=600009.SH`. `reasons` contains `bottom_zone`. `detail.volume_expanded_outside_zone` is true. Daily bars: `GET /api/charts/600009.SH/daily`. |
@@ -65,7 +68,7 @@ curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
 
 Rule thresholds are not environment variables. Read them with `GET /api/params` and change them with `PUT /api/params`. A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
 
-`rsi_threshold` must be greater than 0. `0` and any negative value are rejected. `buy_slow_period` must be greater than `buy_fast_period` (both 5 is rejected). Either mistake is HTTP 422 with a validation message, not a 500, and the stored parameters stay as they were.
+`rsi_threshold` must be greater than 0. `0` and any negative value are rejected. `buy_slow_period` must be greater than `buy_fast_period` (both 5 is rejected). `buy_window_start` must be earlier than `buy_window_end`. Any of these is HTTP 422 with a validation message, not a 500, and the stored parameters stay as they were.
 
 ```bash
 curl -s http://127.0.0.1:8741/api/params
@@ -91,8 +94,11 @@ CORS is open so a separate workbench can call this from another origin. Nothing 
 | `GET` | `/api/params` | Current rule parameters, including `tech_etfs` |
 | `PUT` | `/api/params` | Partial update, then recompute |
 | `GET` | `/api/pool?status=active` | Pool spells. `status` is `active`, `expired`, `exited_stage_low`, or `all` |
-| `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, `buy_suppressed`, or `all`. Optional `symbol`, `limit`, `offset` |
+| `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, `buy_suppressed`, `sell`, or `all`. Optional `symbol`, `limit`, `offset` |
 | `GET` | `/api/rejections` | Names that never entered the pool, with `reasons`, `summary`, and `detail`. Optional `symbol` |
+| `GET` | `/api/taken-buys` | Recorded buys with 已按提示买入 and 次日盈亏. Empty until one is recorded |
+| `POST` | `/api/taken-buys` | Record that the user took a buy. Body fields below. Does not submit an order |
+| `DELETE` | `/api/taken-buys/{symbol}` | Clear that symbol's recorded buy and its sell alert |
 | `POST` | `/api/scan` | Run the daily pass and the 15-minute pass. Body: `{"refresh": false}` |
 | `GET` | `/api/regime` | Latest reference snapshot for 上证综指 and the average price |
 | `GET` | `/api/charts/{symbol}/daily` | Daily bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
@@ -102,10 +108,14 @@ CORS is open so a separate workbench can call this from another origin. Nothing 
 
 Every alert and every pool spell includes:
 
-- `rule_id` — `observe.v1.entry` or `buy.v1.ma_golden_cross_15m`
+- `rule_id` — `observe.v1.entry`, `buy.v1.ma_golden_cross_15m`, or `sell.v1.next_day_floating_profit`
 - `market_snapshot` — the trigger bar, indicator values, and nearby K-line context
 - `param_snapshot` — the parameter values used to compute it
-- `regime_snapshot` — both series at the trigger session (`close`, `ma`, `ma_prev`, `good`) and `risk_on` (true only when both are 好). A market-blocked cross also sets `blocked_by_market`, `block_reason` (`market`), and `block_label` (`被市场条件拦住`)
+- `regime_snapshot` — both series at the trigger session (`close`, `ma`, `ma_prev`, `good`) and `risk_on` (true only when both are 好)
+- Block markers, on a suppressed buy: `blocked_by_market` with `block_reason` `market` and `block_label` `被市场条件拦住`, or `blocked_by_time` with `block_reason` `time` and `block_label` `被时间条件拦住`. A single record carries one of those reasons
+- `afternoon_rally` — display-only 午后涨幅 on buy and suppressed-buy records. The same object is copied onto `market_snapshot.indicators.afternoon_rally`
+
+`POST /api/taken-buys` accepts `symbol`, and one of `price`, `alert_id` (a buy alert; the trigger close and time are copied), or `snapshot` (`close`, or `trigger_bar.close`). `bought_at` overrides the alert time. One open record is kept per symbol. Records are stored in `data/taken_buys.json` next to the parameter file and survive a recompute.
 
 Alerts are newest first.
 
@@ -145,15 +155,48 @@ A name already in the pool is not re-tested for entry. After it leaves, a later 
 - "Trading days" follow the index calendar (上证综指 `000001.SH` by default). A halt that simply omits a bar still consumes a market session. If the index series is missing, the calendar falls back to the union of loaded bars and the index leg is unavailable. Names can still enter the pool. Buy alerts stay off until both series can be scored as 好.
 - The entry is known at the cash close (15:00). Fifteen-minute bars at or before that close are not buy candidates. The exit session's 15-minute bars still are, because the stage-low break is only known at that close. The following session is not.
 
-### Buy alert (15-minute bars)
+### Buy alert (15-minute bars, afternoon window)
 
-All three have to be true on the session of the 15-minute bar:
+The system prompts. The user decides whether to buy.
+
+All of the following have to be true:
 
 - The symbol is still inside an observe spell. A golden cross on anything else is ignored.
-- The fast simple moving average crosses from at or below the slow average to above it.
-- The market is 好: **both** 上证综指 and the equal-weight A-share average are 好. If either series is not 好 or is unavailable, no buy alert is written. The cross is stored as `buy_suppressed` with the 15-minute snapshot and both series, and `blocked_by_market` is true.
+- The fast simple moving average crosses from at or below the slow average to above it, or a cross from earlier the same session is still in effect at the first bar inside the window (fast MA strictly above slow MA). A fresh cross inside the window is not required for that carry-forward.
+- The bar that would emit the buy ends inside the afternoon window. `buy_window_start` and `buy_window_end` are `HH:MM` strings, default `13:00` and `15:00`. A 15-minute bar is inside when its end clock time is greater than or equal to the start and less than or equal to the end, so the 13:15 bar and the 15:00 close are inside and the 11:30 morning close is outside. `buy_window_start` must be earlier than `buy_window_end`; an inverted pair is HTTP 422 and the stored parameters stay as they were.
+- The market is 好 at that emission bar: **both** 上证综指 and the equal-weight A-share average are 好. If either series is not 好 or is unavailable, no buy alert is written. The record is `buy_suppressed` with `blocked_by_market`, `block_reason` `market`, and `block_label` `被市场条件拦住`.
+
+A golden cross whose bar ends before `buy_window_start`, or after `buy_window_end`, does not emit a buy. It is stored as `buy_suppressed` with `blocked_by_time`, `block_reason` `time`, and `block_label` `被时间条件拦住`, including when the market is also not 好. The market label is reserved for a buy that would have been emitted inside the window. A cross after the window is not pulled back to the open. Carry-forward runs once per session, from a cross before the window to the first in-window bar, and only while the fast MA is still strictly above the slow MA. If price has fallen back by then, the time-blocked cross remains and no buy is emitted. The carried buy's `market_snapshot.indicators.carry_forward` is true and `cross_at` is the morning cross time. A cross that lands on the first in-window bar is an ordinary buy, not a carry.
 
 `buy_fast_period` and `buy_slow_period` (default 5 and 20) are **bar counts on the 15-minute series**, not 5 and 20 trading days converted into bars. Daily observe conditions are not checked again.
+
+### 午后涨幅 (display only)
+
+`afternoon_rally` tells the workbench whether the name has already rallied, 是否已大涨. It does not emit a buy and it does not suppress one. A name under the threshold still buys when the window and the market switch allow it. A name at or above the threshold still buys, with the flag set.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `afternoon_rally_threshold` | `0.01` | Inclusive fraction. `0.01` is 1% |
+| `afternoon_rally_baseline` | `11:30` | Clock time of the morning-close bar |
+
+On each buy and each suppressed buy, `afternoon_rally` carries:
+
+- `symbol_baseline`, `symbol_price`, `symbol_change` — the name, from the baseline bar's close to the trigger close
+- `index_symbol` (`000001.SH`), `index_baseline`, `index_price`, `index_change` — 上证综指, the same way, from its 15-minute bars
+- `symbol_rallied`, `index_rallied` — true when that change is at or above the threshold
+- `rallied` and `label` — the name only. `已大涨` or `未大涨`. The index number is context for the user
+
+`applicable` is false, and the changes are null, when the trigger is still before the baseline (a 09:45 cross has not made an afternoon move). A missing 11:30 bar or a missing index 15-minute series leaves that leg null. The buy decision is unchanged. In `akshare` mode the index bars come from `index_zh_a_hist_min_em` when that helper is available; a failure is the warning `missing_index_intraday`.
+
+### Sell alert (next session, after a recorded buy)
+
+V1 sell is a reminder, not an order. If the user did not record a buy, no sell is emitted for that symbol.
+
+`POST /api/taken-buys` records the buy (`symbol`, time, and price or snapshot). `GET /api/taken-buys` returns each record with `label` `已按提示买入` and the next session's `pnl` / `pnl_ratio` under `pnl_label` `次日盈亏`. `profitable` is true when the next price is strictly above the recorded price. `DELETE /api/taken-buys/{symbol}` clears the record.
+
+The next session is the next date on the trading calendar after `bought_at`. The reference price is the last 15-minute close of that session when those bars exist (`next_price_source` `intraday_close`), otherwise the daily close (`daily_close`). A later session is not scanned for a catch-up sell. A missing next session leaves the P&L null and emits nothing.
+
+A sell alert (`sell.v1.next_day_floating_profit`, `type=sell`) is emitted when `pnl_ratio` is strictly greater than `sell_min_profit_ratio` (default `0`, so any positive profit). Raising the ratio keeps a smaller gain on the position view and withholds the alert. A flat session is not a sell. The market switch does not gate it. The alert's indicators repeat `position_label`, `pnl_label`, `buy_price`, `next_price`, `pnl`, and `pnl_ratio`.
 
 ### 好
 
@@ -169,7 +212,7 @@ Chart reads use the same `rsi_period` as the observe rule unless the request pas
 
 ## Data sources and missing data
 
-`DATA_SOURCE=sample` builds a weekday calendar (not the real exchange calendar) and hand-made price paths. The three happy-path names complete the observe pattern and print one 5/20 cross on the next session, while both series are 好. `601318.SH` crosses on a later session inside the pool TTL, after 上证综指 has been pulled below its MA. `000008.SZ` enters and then closes under its entry stage low. `600000.SH`, `000009.SZ`, and `600009.SH` never enter; `GET /api/rejections` says why. Prices are not market history. The soft index session is calibrated for the default `regime_ma_period` of 20.
+`DATA_SOURCE=sample` builds a weekday calendar (not the real exchange calendar) and hand-made price paths. The three happy-path names complete the observe pattern and each produce one buy on the next session, while both series are 好. `000001.SZ` crosses at 09:45 and is carried to 13:15. `300001.SZ` and `512480.SH` cross at 13:15. `601318.SH` crosses on a later session inside the pool TTL and inside the afternoon window, after 上证综指 has been pulled below its MA. `000008.SZ` enters and then closes under its entry stage low. `600000.SH`, `000009.SZ`, and `600009.SH` never enter; `GET /api/rejections` says why. The session after a happy-path buy is a higher flat 15-minute path so a recorded buy can show a next-day profit. Prices are not market history. The soft index session is calibrated for the default `regime_ma_period` of 20.
 
 `DATA_SOURCE=akshare` uses the current AkShare endpoints:
 
@@ -193,17 +236,18 @@ What happens when data is missing:
 | Index history missing | Index leg `unavailable`. Calendar falls back to loaded bars. Pool entry still runs. Buy alerts stay off. |
 | Average-price series missing | That leg is `unavailable`. Pool entry still runs. Buy alerts stay off. |
 | No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert and no suppressed-buy record. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. |
+| No 15-minute bars for 上证综指 | The index leg of `afternoon_rally` is null. Warning `missing_index_intraday` in AkShare mode. Buy alerts are unchanged. Pool entry is unchanged. |
 | Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |
 
 ## Layout
 
 ```
-app/domain/   indicators, universe, observe entry, pool, buy cross, regime
+app/domain/   indicators, universe, observe entry, pool, buy window, rally annotation, sell reminder, regime
 app/data/     sample book, equal-weight proxy, AkShare provider
-app/services/ replay and the parameter store
+app/services/ replay, the parameter store, and taken-buy notes
 app/api/      HTTP routes
-tests/        rule engine, pool, regime, replay, API, no-order check
+tests/        rule engine, buy window, rally flag, sell reminder, pool, regime, replay, API, no-order check
 ```
 
 `pytest` does not call the network. It drives the rule functions and the sample book.

@@ -97,9 +97,16 @@ def test_sample_keeps_three_buys_and_a_later_market_block():
         _assert_regime_fields(alert.regime_snapshot, index_good=True, average_good=True)
 
     suppressed = [alert for alert in result.alerts if alert.alert_type == "buy_suppressed"]
-    assert len(suppressed) == 1
-    assert result.suppressed_buy_alerts == 1
-    blocked = suppressed[0]
+    assert result.suppressed_buy_alerts == len(suppressed)
+    timed = [alert for alert in suppressed if alert.blocked_by_time]
+    assert len(timed) == 1
+    assert timed[0].symbol == "000001.SZ"
+    assert timed[0].block_reason == "time"
+    assert timed[0].block_label == "被时间条件拦住"
+    assert timed[0].blocked_by_market is False
+    market = [alert for alert in suppressed if alert.symbol == SUPPRESSED_BUY_SYMBOL]
+    assert len(market) == 1
+    blocked = market[0]
     assert blocked.symbol == SUPPRESSED_BUY_SYMBOL
     assert blocked.trade_date != buy_day
     assert blocked.trade_date > buy_day
@@ -240,8 +247,10 @@ def test_weak_market_still_enters_the_pool_but_blocks_the_buy():
     suppressed = [alert for alert in result.alerts if alert.alert_type == "buy_suppressed"]
     assert suppressed
     assert result.suppressed_buy_alerts == len(suppressed)
+    assert len(suppressed) == 1
     blocked = suppressed[0]
     assert blocked.blocked_by_market is True
+    assert blocked.blocked_by_time is False
     assert blocked.block_reason == "market"
     assert blocked.block_label == "被市场条件拦住"
     assert blocked.market_snapshot.timeframe == "15m"
@@ -265,6 +274,7 @@ def test_one_series_risk_on_does_not_emit_a_buy_alert():
     _assert_regime_fields(observe.regime_snapshot, index_good=True, average_good=False)
     blocked = next(alert for alert in index_only.alerts if alert.alert_type == "buy_suppressed")
     assert blocked.blocked_by_market is True
+    assert blocked.blocked_by_time is False
     assert blocked.block_label == "被市场条件拦住"
     _assert_regime_fields(blocked.regime_snapshot, index_good=True, average_good=False)
 
