@@ -28,6 +28,8 @@ class Settings:
     akshare_adjust: str = "qfq"
     akshare_pause_seconds: float = 0.2
     akshare_retries: int = 2
+    akshare_rate_limit_cooldown_seconds: float = 300.0
+    akshare_spot_max_pages: int = 4
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -37,6 +39,12 @@ class Settings:
         adjust = os.environ.get("AKSHARE_ADJUST", "qfq").strip().lower()
         if adjust not in {"", "qfq", "hfq"}:
             raise ValueError("AKSHARE_ADJUST must be qfq, hfq, or empty")
+        spot_pages = int(os.environ.get("AKSHARE_SPOT_MAX_PAGES", "4"))
+        if spot_pages < 1:
+            raise ValueError("AKSHARE_SPOT_MAX_PAGES must be at least 1")
+        cooldown = float(os.environ.get("AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS", "300"))
+        if cooldown < 0:
+            raise ValueError("AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS must be zero or greater")
         return cls(
             data_source=source,
             host=os.environ.get("HOST", "0.0.0.0"),
@@ -49,6 +57,8 @@ class Settings:
             akshare_adjust=adjust,
             akshare_pause_seconds=float(os.environ.get("AKSHARE_PAUSE_SECONDS", "0.2")),
             akshare_retries=int(os.environ.get("AKSHARE_RETRIES", "2")),
+            akshare_rate_limit_cooldown_seconds=cooldown,
+            akshare_spot_max_pages=spot_pages,
         )
 
     @property

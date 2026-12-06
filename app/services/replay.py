@@ -53,7 +53,7 @@ from app.safety import BUY_RULE_ID, OBSERVE_RULE_ID
 
 IntradayLoader = Callable[[list[str]], dict[str, list[IntradayBar]]]
 
-_DEGRADED = {"provider_unavailable", "universe_unavailable"}
+_DEGRADED = {"provider_unavailable", "universe_unavailable", "provider_rate_limited"}
 
 
 def run_replay(
