@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>纪律交易工作台</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1>纪律交易工作台</h1>
+        <div class="tag">只提示买卖 · 绝不下单</div>
+        <div class="tag" id="dataSource">正在连接接口…</div>
+      </div>
+      <div class="markets">
+        <div class="m-card">
+          <div class="k" id="indexName">上证综指</div>
+          <div class="row"><span class="v" id="indexVal">—</span><span class="chg" id="indexChg"></span></div>
+          <div class="pill ok" id="indexPill">—</div>
+        </div>
+        <div class="m-card">
+          <div class="k" id="avgName">全A算术平均</div>
+          <div class="row"><span class="v" id="avgVal">—</span><span class="chg" id="avgChg"></span></div>
+          <div class="pill ok" id="avgPill">—</div>
+        </div>
+      </div>
+      <div class="switch-box">
+        <div id="buyState" class="buy-state on">买入提示：—</div>
+        <button class="demo-btn" id="scanBtn" type="button">重新扫描</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="side">
+        <nav class="tabs">
+          <button class="tab active" data-tab="pool" type="button">观察池</button>
+          <button class="tab" data-tab="alerts" type="button">买卖提示</button>
+          <button class="tab" data-tab="journal" type="button">复盘记录</button>
+          <button class="tab" data-tab="params" type="button">纪律参数</button>
+        </nav>
+        <div id="poolViews" class="subtabs show">
+          <button type="button" class="subtab active" data-view="active">在池</button>
+          <button type="button" class="subtab" data-view="exited">已出池</button>
+          <button type="button" class="subtab" data-view="rejected">未进池</button>
+        </div>
+        <div id="list" class="list"></div>
+        <form id="params" class="params" onsubmit="return false">
+          <h3>标的与活跃度</h3>
+          <div class="field"><label>近20日日均成交额不低于（万元）</label><input id="p_avgAmountWan" type="number" min="0" step="100"></div>
+          <div class="field field-full"><label>科技ETF名单（每行一个代码，同样按成交额过滤）</label><textarea id="p_techEtfs" rows="6" spellcheck="false"></textarea></div>
+          <p class="hint">A股排除科创板、北交所、ST、停牌。改完后点「保存并重算」，会写回后端并重新扫描。当前样例如需保留，请先不要改名单后重算。</p>
+          <h3>观察进池（日K，同时满足）</h3>
+          <div class="field"><label>放量：相对20日均量倍数</label><input id="p_volMult" type="number" min="0.1" step="0.1"></div>
+          <div class="field"><label>底部区域：近20日低点上方%</label><input id="p_bottomPct" type="number" min="0" step="0.5"></div>
+          <div class="field"><label>底部连续放量天数</label><input id="p_bottomVolDays" type="number" min="1" step="1"></div>
+          <div class="field"><label>价格新低回看天数</label><input id="p_newLowDays" type="number" min="1" step="1"></div>
+          <div class="field"><label>RSI 周期</label><input id="p_rsiPeriod" type="number" min="2" step="1"></div>
+          <div class="field"><label>RSI 低位阈值</label><input id="p_rsiLow" type="number" min="1" max="100" step="1"></div>
+          <div class="field"><label>近几日不再创新低才进池</label><input id="p_noNewLowDays" type="number" min="1" step="1"></div>
+          <div class="field"><label>观察池有效期（交易日）</label><input id="p_poolDays" type="number" min="1" step="1"></div>
+          <p class="hint">持续下跌不设固定天数和跌幅。价格创20日新低但RSI抬升且低于阈值，价格新低而MA20乖离率未创新低，视为背离。收盘跌破阶段低点提前出池。</p>
+          <h3>买入提示（15分钟）</h3>
+          <div class="field"><label>快速均线周期</label><input id="p_maFast" type="number" min="1" step="1"></div>
+          <div class="field"><label>慢速均线周期</label><input id="p_maSlow" type="number" min="2" step="1"></div>
+          <div class="field"><label>买入窗口开始（HH:MM）</label><input id="p_buyStart" type="text" placeholder="13:00"></div>
+          <div class="field"><label>买入窗口结束（HH:MM）</label><input id="p_buyEnd" type="text" placeholder="15:00"></div>
+          <div class="field"><label>午后涨幅标注阈值（%）</label><input id="p_rallyPct" type="number" min="0" step="0.1"></div>
+          <div class="field"><label>午后涨幅起点（HH:MM）</label><input id="p_rallyBase" type="text" placeholder="11:30"></div>
+          <div class="field"><label>次日浮盈卖出最低涨幅（%）</label><input id="p_sellMinPct" type="number" min="0" step="0.1"></div>
+          <p class="hint">仅对仍在观察池内的标的提示。默认买入窗口 13:00–15:00；窗口外的金叉只记「被时间条件拦住 / 早盘金叉，仅供观察」，不会发买入提示。大盘（上证综指）与全A算术平均须同时收在各自20日均线上方（含触及）才发买入提示；不满足时标明「被市场条件拦住」。午后涨幅只做标注，不是门槛。次日浮盈按下一个交易日计算。系统不会下单。</p>
+          <button class="btn primary" id="saveParams" type="button" style="margin-top:12px;width:100%">保存并重算</button>
+          <p class="hint" id="paramsMsg"></p>
+        </form>
+      </aside>
+
+      <main class="main">
+        <div id="histBanner" class="banner hist"></div>
+        <div id="banner" class="banner"></div>
+        <div class="detail-head">
+          <div>
+            <h2 id="stockTitle">—</h2>
+            <div class="sub" id="stockSub"></div>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="btnDid" type="button">记下：已按提示买入</button>
+            <button class="btn" id="btnClearTaken" type="button" hidden>撤销买入记录</button>
+            <button class="btn" id="btnSkip" type="button">记下：未按纪律执行</button>
+          </div>
+        </div>
+        <div id="conds" class="conds"></div>
+        <div id="alertBox" style="margin-bottom:14px"></div>
+        <div class="charts">
+          <section class="chart-card">
+            <h3><span>日线 <span class="legend">红涨绿跌 · 下方为成交量和 RSI，虚线是低位阈值 · 阴影为底部区域</span></span><button type="button" class="btn chart-toggle" id="dailyRangeBtn">看全区间</button></h3>
+            <canvas id="dailyChart" height="400"></canvas>
+          </section>
+          <section class="chart-card">
+            <h3>15分钟 <span class="legend">黄线快均线 · 蓝线慢均线 · 下方为成交量和 RSI</span></h3>
+            <canvas id="minChart" height="400"></canvas>
+          </section>
+        </div>
+        <p class="foot" id="foot">工作台已对接后端接口。观察池、买卖提示、日K/15分钟成交量和 RSI 均来自规则引擎。已按提示买入会写回后端，并据此计算次日盈亏；本机还会留下是否按纪律执行的备忘。系统不会下单。</p>
+      </main>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
