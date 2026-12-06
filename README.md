@@ -63,8 +63,10 @@ curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
 | `MAX_SYMBOLS` | `80` | AkShare fetch cap, before the ETF list is added |
 | `HISTORY_CALENDAR_DAYS` | `360` | How far back daily history is requested |
 | `AKSHARE_ADJUST` | `qfq` | `qfq`, `hfq`, or empty for no adjustment |
-| `AKSHARE_PAUSE_SECONDS` | `0.2` | Pause between AkShare calls |
-| `AKSHARE_RETRIES` | `2` | Extra attempts after a failed call |
+| `AKSHARE_PAUSE_SECONDS` | `0.2` | Pause between quote calls |
+| `AKSHARE_RETRIES` | `2` | Extra attempts after a transient failure. A detected Eastmoney ban is not retried |
+| `AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS` | `300` | After a push2 ban, skip further Eastmoney quote calls for this many seconds |
+| `AKSHARE_SPOT_MAX_PAGES` | `4` | Maximum ranking pages requested for the A-share list. The walk stops earlier once `MAX_SYMBOLS` eligible names are in hand |
 
 Rule thresholds are not environment variables. Read them with `GET /api/params` and change them with `PUT /api/params`. A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
 
@@ -214,28 +216,66 @@ Chart reads use the same `rsi_period` as the observe rule unless the request pas
 
 `DATA_SOURCE=sample` builds a weekday calendar (not the real exchange calendar) and hand-made price paths. The three happy-path names complete the observe pattern and each produce one buy on the next session, while both series are 好. `000001.SZ` crosses at 09:45 and is carried to 13:15. `300001.SZ` and `512480.SH` cross at 13:15. `601318.SH` crosses on a later session inside the pool TTL and inside the afternoon window, after 上证综指 has been pulled below its MA. `000008.SZ` enters and then closes under its entry stage low. `600000.SH`, `000009.SZ`, and `600009.SH` never enter; `GET /api/rejections` says why. The session after a happy-path buy is a higher flat 15-minute path so a recorded buy can show a next-day profit. Prices are not market history. The soft index session is calibrated for the default `regime_ma_period` of 20.
 
-`DATA_SOURCE=akshare` uses the current AkShare endpoints:
+`DATA_SOURCE=akshare` reads AkShare, with Eastmoney as the primary quote host:
 
-- Spot list, ST board, and the day's halt table: `stock_zh_a_spot_em`, `stock_zh_a_st_em`, `stock_tfp_em`
-- Daily bars: `stock_zh_a_hist_em` for stocks, `fund_etf_hist_em` for symbols on `tech_etfs`
-- 15-minute bars: `stock_zh_a_hist_min_em` or `fund_etf_hist_min_em`, and only for names that entered the pool
-- Index and optional average-price symbol: `index_zh_hist_em`
+- A-share list: a few pages of the Eastmoney board sorted by 成交额, not `stock_zh_a_spot_em`. That helper walks about 60 push2 pages and is what gets the IP banned. `AKSHARE_SPOT_MAX_PAGES` caps the walk (default 4). It stops sooner once `MAX_SYMBOLS` eligible names are in hand. Names whose label contains `ST` / `*ST` are dropped here. The full ST-board download is another push2 crawl, so it is not requested.
+- Halt table: `stock_tfp_em` for the loaded trading session, from Eastmoney's data center rather than push2. A weekend scan asks for that session (for example `2026-12-04`), not the calendar day the process woke up.
+- Daily bars: one Eastmoney K-line request per symbol (stocks and `tech_etfs`). This is the same history `stock_zh_a_hist_em` / `fund_etf_hist_em` return, without a board-wide crawl.
+- 15-minute bars: one Eastmoney K-line request, and only for names that entered the pool, plus 上证综指 for the 午后涨幅 leg.
+- Index and optional average-price symbol: one Eastmoney K-line for that code (`1.000001` for 上证综指). `index_zh_hist_em` is not used, because it first downloads every index code.
 
 Daily stock and ETF prices default to forward adjustment (`qfq`) so a split does not look like a new low. 成交额 is stored as the source reported it.
 
-AkShare mode does not download every listed name. It keeps the top `MAX_SYMBOLS` eligible names by the latest spot 成交额, then always adds `tech_etfs`. The real 20-session turnover rule still runs after the download, so a name can clear the spot screen and still be rejected. The first live scan is slow; later scans reuse `data/cache` until you POST `{"refresh": true}` or change the universe fields.
+AkShare mode does not download every listed name. It keeps the top `MAX_SYMBOLS` eligible names by the latest 成交额, then always adds `tech_etfs`. The real 20-session turnover rule still runs after the download, so a name can clear the spot screen and still be rejected. The first live scan is slow; later scans reuse `data/cache` until you POST `{"refresh": true}` or change the universe fields. `SCAN_ON_STARTUP` stays off for `akshare` unless you set it.
+
+### Last trading session, including 2026-12-04
+
+`as_of` on `POST /api/scan`, `GET /api/pool`, `GET /api/alerts`, and `GET /api/health` is the last trading session in the loaded bars. It is not the wall-clock date. When that session is before the day the workbench is open, label the book 上一交易日历史数据. After the weekend of 2026-12-06 the session is `2026-12-04`.
+
+Leave `SCAN_ON_STARTUP` unset (it is off for AkShare) and run a scan yourself:
+
+```bash
+DATA_SOURCE=akshare SCAN_ON_STARTUP=0 python -m app
+curl -s -X POST http://127.0.0.1:8741/api/scan \
+  -H 'content-type: application/json' \
+  -d '{"refresh": false}'
+```
+
+A smaller first check is the same command with `MAX_SYMBOLS=3`. The ETF list is still added on top of that cap. Read `status`, `as_of`, and `warnings`. `as_of` should be `2026-12-04` while that session is the newest bar in the file.
+
+### When Eastmoney rate-limits
+
+Eastmoney's push2 hosts drop the connection after a short burst. AkShare raises `Push2RateLimitError` and does not retry, because another request extends the ban (about five minutes the first time, much longer if you keep calling). `AKSHARE_RETRIES` still covers timeouts and other transient errors. It does not retry a detected ban. The process then skips push2 for `AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS` (default 300).
+
+What the scan uses instead, in order:
+
+1. The last cached list and bars under `data/cache`, including when `refresh` is true and the live call was just refused.
+2. If nothing is cached: a Tencent turnover ranking and Tencent daily bars through AkShare, and Sina 15-minute bars (not forward-adjusted) for the pool. The warning code is `history_fallback`. `status` stays `ok` when bars were loaded. `as_of` is still the session in that data.
+
+When the live call is refused and there is no cache and the fallback is empty, the scan is not an empty market:
+
+| Call | What you get |
+| --- | --- |
+| `POST /api/scan` | HTTP 200, `status` `degraded`, `as_of` null, `universe_size` 0, `pool` and `alerts` empty. `warnings` contains `provider_rate_limited`. The message says this empty pool is a failed fetch, not an empty market. |
+| `GET /api/pool` | HTTP 200, `scan_status` `degraded`, `count` 0, `members` empty, the same warning. |
+| `GET /api/alerts` | HTTP 200, `scan_status` `degraded`, `total` 0, `alerts` empty, the same warning. |
+| `GET /api/health` | HTTP 200, `status` `ok` (the process is up), `scan_status` `degraded`, `orders_enabled` false, the same warning. |
+
+`orders_enabled` stays false either way. Wait for the cooldown before posting another refresh. A second push2 request during the ban makes the block longer.
 
 What happens when data is missing:
 
 | Situation | Result |
 | --- | --- |
 | Spot list cannot be loaded | Scan status `degraded`, empty universe, warning `provider_unavailable`. No alerts. |
+| Eastmoney rate-limits the list, and a cache or the Tencent fallback has bars | Scan status `ok`. Warning `universe_from_cache` or `history_fallback`. `as_of` is the trading session in that data. |
+| Eastmoney rate-limits the list, and nothing cached or fallback is available | Scan status `degraded`, warning `provider_rate_limited`. `GET /api/pool` and `GET /api/alerts` repeat `scan_status` `degraded` and that warning. The empty pool is a failed fetch, not an empty market. |
 | One symbol's history call fails or returns nothing | That symbol is skipped. Warning `provider_error` or `missing_bars`. Other symbols continue. |
 | 成交额 missing on the turnover window | Warning `missing_turnover`. The name is not evaluated. Amount is not invented. |
 | History too short for the lookbacks | No entry. The last session is counted under `insufficient_history`. |
 | Index history missing | Index leg `unavailable`. Calendar falls back to loaded bars. Pool entry still runs. Buy alerts stay off. |
 | Average-price series missing | That leg is `unavailable`. Pool entry still runs. Buy alerts stay off. |
-| No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert and no suppressed-buy record. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. |
+| No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert and no suppressed-buy record. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. While Eastmoney is in the cooldown, the same bars are read from Sina without forward adjustment; a miss is still `missing_intraday`. |
 | No 15-minute bars for 上证综指 | The index leg of `afternoon_rally` is null. Warning `missing_index_intraday` in AkShare mode. Buy alerts are unchanged. Pool entry is unchanged. |
 | Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |

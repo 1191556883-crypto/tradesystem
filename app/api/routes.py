@@ -41,8 +41,10 @@ class HealthResponse(BaseModel):
     rule_ids: dict[str, str]
     last_scan_at: str | None = None
     as_of: str | None = None
+    scan_status: str | None = None
     pool_active: int
     alert_count: int
+    warnings: list[DataWarning] = Field(default_factory=list)
 
 
 class ScanRequest(BaseModel):
@@ -50,19 +52,27 @@ class ScanRequest(BaseModel):
 
 
 class PoolResponse(BaseModel):
+    scan_status: Literal["ok", "degraded"]
     as_of: str | None
     count: int
     members: list[PoolMember]
+    warnings: list[DataWarning] = Field(default_factory=list)
 
 
 class AlertResponse(BaseModel):
+    scan_status: Literal["ok", "degraded"]
+    as_of: str | None = None
     total: int
     alerts: list[Alert]
+    warnings: list[DataWarning] = Field(default_factory=list)
 
 
 class RejectionResponse(BaseModel):
+    scan_status: Literal["ok", "degraded"]
+    as_of: str | None = None
     total: int
     rejections: list[EntryRejection]
+    warnings: list[DataWarning] = Field(default_factory=list)
 
 
 class RegimeResponse(BaseModel):
@@ -131,8 +141,10 @@ def health(request: Request) -> HealthResponse:
         rule_ids={"observe": OBSERVE_RULE_ID, "buy": BUY_RULE_ID, "sell": SELL_RULE_ID},
         last_scan_at=None if result is None else result.scanned_at.isoformat(timespec="seconds"),
         as_of=None if result is None or result.as_of is None else result.as_of.isoformat(),
+        scan_status="not_scanned" if result is None else result.status,
         pool_active=0 if result is None else result.pool_active,
         alert_count=0 if result is None else result.observe_alerts + result.buy_alerts + result.sell_alerts,
+        warnings=[] if result is None else result.warnings,
     )
 
 
@@ -169,9 +181,11 @@ def get_pool(
     result = _require_scan(request)
     members = result.pool if status == "all" else [item for item in result.pool if item.status == status]
     return PoolResponse(
+        scan_status=result.status,
         as_of=None if result.as_of is None else result.as_of.isoformat(),
         count=len(members),
         members=members,
+        warnings=result.warnings,
     )
 
 
@@ -194,7 +208,13 @@ def get_rejections(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         rows = [item for item in rows if item.symbol == wanted]
-    return RejectionResponse(total=len(rows), rejections=rows)
+    return RejectionResponse(
+        scan_status=result.status,
+        as_of=None if result.as_of is None else result.as_of.isoformat(),
+        total=len(rows),
+        rejections=rows,
+        warnings=result.warnings,
+    )
 
 
 @router.get("/api/alerts", response_model=AlertResponse, tags=["alerts"])
@@ -212,7 +232,13 @@ def get_alerts(
     if symbol:
         alerts = [item for item in alerts if item.symbol == symbol]
     window = alerts[offset : offset + limit]
-    return AlertResponse(total=len(alerts), alerts=window)
+    return AlertResponse(
+        scan_status=result.status,
+        as_of=None if result.as_of is None else result.as_of.isoformat(),
+        total=len(alerts),
+        alerts=window,
+        warnings=result.warnings,
+    )
 
 
 @router.get("/api/taken-buys", response_model=TakenBuyListResponse, tags=["taken-buys"])
