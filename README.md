@@ -280,6 +280,14 @@ What happens when data is missing:
 | Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |
 
+## Workbench
+
+`workbench/` is the static page (`index.html`, `styles.css`, `app.js`). Short run notes are in `workbench/README.md`.
+
+For a fresh latest session, POST `/api/scan` with `{"refresh": true}` and treat the returned `as_of` as the session date. That book is the loaded session, not live trading. The system only alerts and never places an order.
+
+A page on `127.0.0.1` or `localhost` at a port other than `8741` calls `http://<that host>:8741`. A page served from another host calls the same origin. `?api=` overrides the address. If the page and the API share one host, proxy `/api` to the backend so those same-origin calls work. Opening the page does not POST `/api/scan` for AkShare.
+
 ## Layout
 
 ```
@@ -287,6 +295,7 @@ app/domain/   indicators, universe, observe entry, pool, buy window, rally annot
 app/data/     sample book, equal-weight proxy, AkShare provider
 app/services/ replay, the parameter store, and taken-buy notes
 app/api/      HTTP routes
+workbench/    static page (index.html, styles.css, app.js)
 tests/        rule engine, buy window, rally flag, sell reminder, pool, regime, replay, API, no-order check
 ```
 
