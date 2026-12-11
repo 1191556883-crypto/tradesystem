@@ -230,7 +230,7 @@ AkShare mode does not download every listed name. It keeps the top `MAX_SYMBOLS`
 
 ### Last trading session, including 2026-12-04
 
-`as_of` on `POST /api/scan`, `GET /api/pool`, `GET /api/alerts`, and `GET /api/health` is the last trading session in the loaded bars. It is not the wall-clock date. When that session is before the day the workbench is open, label the book 上一交易日历史数据. After the weekend of 2026-12-06 the session is `2026-12-04`.
+`as_of` on `POST /api/scan`, `GET /api/pool`, `GET /api/alerts`, and `GET /api/health` is the last trading session in the loaded bars. It is not the wall-clock date, and the workbench does not call it 上一交易日. The page treats a scan as the latest closed trading day only when the backend reports the same date for the stocks, 上证综指, and the average price, says those dates agree, and that date is the latest closed trading day, with a non-empty 上证综指 daily series. If those fields are missing, the dates disagree, or the index series is empty, the page shows 数据不完整 and does not present the scan as successful. If the shared date is earlier than the latest closed trading day, the page shows 数据过期. After the weekend of 2026-12-06 the loaded session in the example file is `2026-12-04`.
 
 Leave `SCAN_ON_STARTUP` unset (it is off for AkShare) and run a scan yourself:
 
@@ -280,6 +280,14 @@ What happens when data is missing:
 | Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |
 
+## Workbench
+
+`workbench/` is the static page (`index.html`, `styles.css`, `app.js`). Short run notes are in `workbench/README.md`.
+
+For a fresh latest session, POST `/api/scan` with `{"refresh": true}`. The returned `as_of` is only the loaded session. The page does not call it 上一交易日, and it does not treat `as_of` alone as the latest closed trading day. The book is not live trading. The system only alerts and never places an order.
+
+A page on `127.0.0.1` or `localhost` at a port other than `8741` calls `http://<that host>:8741`. A page served from another host calls the same origin. `?api=` overrides the address. If the page and the API share one host, proxy `/api` to the backend so those same-origin calls work. Opening the page does not POST `/api/scan` for AkShare.
+
 ## Layout
 
 ```
@@ -287,6 +295,7 @@ app/domain/   indicators, universe, observe entry, pool, buy window, rally annot
 app/data/     sample book, equal-weight proxy, AkShare provider
 app/services/ replay, the parameter store, and taken-buy notes
 app/api/      HTTP routes
+workbench/    static page (index.html, styles.css, app.js)
 tests/        rule engine, buy window, rally flag, sell reminder, pool, regime, replay, API, no-order check
 ```
 
