@@ -128,19 +128,103 @@ function clockToMinutes(s) {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
+function asDate(value) {
+  if (value == null || value === "") return null;
+  const text = String(value).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
+}
+
+function sessionSources() {
+  const health = state.health || {};
+  const regimeBody = state.regimeBody || {};
+  return [health, health.session, regimeBody, regimeBody.session, regimeBody.book]
+    .filter(item => item && typeof item === "object");
+}
+
+function sessionField(keys) {
+  for (const source of sessionSources()) {
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(source, key) && source[key] != null && source[key] !== "") {
+        return source[key];
+      }
+    }
+  }
+  return undefined;
+}
+
+function warningPresent(code) {
+  const warnings = (state.health && state.health.warnings) || [];
+  return warnings.some(item => item && item.code === code);
+}
+
+function indexSeriesMissing() {
+  if (sessionField(["index_daily_empty", "index_series_empty"]) === true) return true;
+  const daily = state.indexDaily;
+  if (!daily || daily.failed) return true;
+  return !Array.isArray(daily.bars) || daily.bars.length === 0;
+}
+
+// The trading day is not the newest bar among stocks and 上证综指.
+// Health as_of alone is not that day. The backend has to report the stock
+// date, the index date, the average-price date, whether they agree, and the
+// latest closed trading day. Missing any of those fails closed.
+function assessBook() {
+  const src = state.health || {};
+  if (!src.data_source) return { kind: "connecting" };
+  if (src.data_source === "sample") {
+    if (state.indexDaily && !state.indexDaily.failed && Array.isArray(state.indexDaily.bars) && state.indexDaily.bars.length === 0) {
+      return { kind: "incomplete", indexEmpty: true };
+    }
+    return { kind: "sample" };
+  }
+  const stock = asDate(sessionField(["stock_as_of", "stocks_as_of"]));
+  const latest = asDate(sessionField(["latest_closed_trading_day", "latest_closed_day"]));
+  const agree = sessionField(["dates_agree"]);
+  let index = asDate(sessionField(["index_as_of"]));
+  let average = asDate(sessionField(["average_as_of", "average_price_as_of"]));
+  const regime = state.regime || {};
+  if (!index && regime.index) index = asDate(regime.index.as_of);
+  if (!average && regime.average_price) average = asDate(regime.average_price.as_of);
+  const indexEmpty = indexSeriesMissing();
+  const hasFields = !!(stock && index && average && latest && (agree === true || agree === false));
+  const sameDate = !!(stock && stock === index && index === average);
+  if (!hasFields || agree !== true || !sameDate || indexEmpty) {
+    return { kind: "incomplete", indexEmpty };
+  }
+  if (stock < latest) return { kind: "stale", session: stock, latest };
+  if (stock !== latest) return { kind: "incomplete", indexEmpty: false };
+  return { kind: "current", session: stock };
+}
+
+function bookShowsBuyPrompts() {
+  if (state.loading) return false;
+  const kind = assessBook().kind;
+  return kind === "current" || kind === "sample";
+}
+
+function bookStatusNotes() {
+  let note = "";
+  if (warningPresent("history_fallback")) note += "东方财富行情受限，本次改用备用数据源。";
+  if (warningPresent("universe_from_cache") && assessBook().kind !== "current") note += "本次结果来自缓存，不作为最近交易日。";
+  return note;
+}
+
 function histBannerText() {
   const src = state.health || {};
-  const asOf = src.as_of || "—";
-  if (src.data_source === "sample") {
-    return "当前是样例数据（截至 " + asOf + "），不是真实行情，不能用来做盘中决策。系统只提示买卖，绝不会下单。";
+  if (state.loading || !src.data_source) return "正在连接行情。系统只提示买卖，绝不会下单。";
+  const book = assessBook();
+  const tail = bookStatusNotes() + "系统只提示买卖，绝不会下单。";
+  if (book.kind === "sample") {
+    return "当前是样例数据（截至 " + (src.as_of || "—") + "），不是真实行情，不能用来做盘中决策。" + tail;
   }
-  if (src.data_source) {
-    const warnings = src.warnings || [];
-    const fallback = warnings.some(item => item && item.code === "history_fallback");
-    const fallbackNote = fallback ? "东方财富行情受限，本次改用备用数据源。" : "";
-    return "当前展示的是上一交易日（" + asOf + "）的历史行情，不是此刻正在交易的实时盘面，不能看起来像正在让你下单。" + fallbackNote + "系统只提示买卖，绝不会下单。";
+  if (book.kind === "stale") {
+    return "数据过期。股票、上证综指和平均价同为 " + book.session + "，早于最近已收盘交易日 " + book.latest + "。这次扫描不作为成功扫描，不展示买入提示。" + tail;
   }
-  return "正在连接行情。系统只提示买卖，绝不会下单。";
+  if (book.kind === "current") {
+    return "本次扫描的交易日是 " + book.session + "，与最近已收盘交易日一致。这不是正在交易的实时盘面。" + tail;
+  }
+  const indexBit = book.indexEmpty ? "上证综指日线为空。" : "";
+  return "数据不完整。" + indexBit + "股票、上证综指和平均价未被确认为同一个最近已收盘交易日。这次扫描不作为成功扫描，不展示买入提示。" + tail;
 }
 
 const state = {
@@ -158,6 +242,8 @@ const state = {
   charts: {},
   rejections: [],
   positions: [],
+  regimeBody: null,
+  indexDaily: null,
   poolView: "active",
   dailyFullRange: false,
   journals: JSON.parse(localStorage.getItem("discipline-journal") || "[]"),
@@ -182,6 +268,7 @@ async function api(path, opts = {}) {
 
 async function loadAll() {
   state.loading = true;
+  state.indexDaily = null;
   state.error = "";
   render();
   try {
@@ -203,6 +290,7 @@ async function loadAll() {
       api("/api/taken-buys").catch(() => ({ positions: [] })),
     ]);
     state.params = params;
+    state.regimeBody = regime;
     state.regime = regime.regime;
     state.riskOn = !!regime.risk_on;
     state.regimeDetail = regime.detail || "";
@@ -210,6 +298,15 @@ async function loadAll() {
     state.alerts = alerts.alerts || [];
     state.rejections = (rejections && rejections.rejections) || [];
     state.positions = (taken && taken.positions) || [];
+    const indexSymbol = (regime.regime && regime.regime.index && regime.regime.index.symbol)
+      || (params && params.index_symbol)
+      || "000001.SH";
+    try {
+      const indexDaily = await api("/api/charts/" + encodeURIComponent(indexSymbol) + "/daily");
+      state.indexDaily = { bars: (indexDaily && indexDaily.bars) || [], failed: false };
+    } catch (e) {
+      state.indexDaily = { bars: [], failed: true };
+    }
     if (!state.selected || !findMember(state.selected)) {
       const first = listRows()[0];
       state.selected = first ? first.symbol : (state.pool[0] && state.pool[0].symbol) || null;
@@ -261,10 +358,12 @@ function alertsFor(symbol, type) {
 
 function listRows() {
   if (state.tab === "alerts") {
+    const showBuys = bookShowsBuyPrompts();
     const seen = new Set();
     const rows = [];
     for (const a of state.alerts) {
       if (a.alert_type !== "buy" && a.alert_type !== "buy_suppressed" && a.alert_type !== "sell") continue;
+      if (!showBuys && a.alert_type !== "sell") continue;
       if (seen.has(a.symbol)) continue;
       seen.add(a.symbol);
       rows.push({
@@ -279,8 +378,9 @@ function listRows() {
     for (const a of state.alerts) {
       if (!seen.has(a.symbol)) continue;
       const row = rows.find(r => r.symbol === a.symbol);
-      if (a.alert_type === "buy") row.buy = a;
-      if (a.alert_type === "buy_suppressed") row.suppressed = a;
+      if (!row) continue;
+      if (showBuys && a.alert_type === "buy") row.buy = a;
+      if (showBuys && a.alert_type === "buy_suppressed") row.suppressed = a;
       if (a.alert_type === "sell") row.sell = a;
     }
     return rows;
@@ -362,8 +462,13 @@ function renderMarket() {
     $("avgPill").className = "pill " + (avg.good ? "ok" : "off");
   }
 
+  const book = assessBook();
+  const showBuys = bookShowsBuyPrompts();
   const box = $("buyState");
-  if (riskOn) {
+  if (!showBuys) {
+    box.className = "buy-state pause";
+    box.textContent = "买入提示：不展示";
+  } else if (riskOn) {
     box.className = "buy-state on";
     box.textContent = "买入提示：开启";
   } else {
@@ -378,7 +483,10 @@ function renderMarket() {
   if (state.error) {
     banner.className = "banner show";
     banner.textContent = state.error;
-  } else if (!riskOn) {
+  } else if (book.kind === "incomplete" || book.kind === "stale") {
+    banner.className = "banner";
+    banner.textContent = "";
+  } else if (!riskOn && showBuys) {
     banner.className = "banner show";
     banner.textContent = state.regimeDetail || "市场条件未同时偏多（上证综指或全A平均未收在20日均线上方），观察池保持，但暂停发出买入提示。";
   } else {
@@ -387,12 +495,27 @@ function renderMarket() {
   }
 
   const src = state.health || {};
-  const asOf = src.as_of || (regime && regime.index && regime.index.as_of) || "—";
-  const source = src.data_source === "sample"
-    ? "样例数据，不是真实行情"
-    : (src.data_source === "akshare" ? "真实行情（历史快照）" : (src.data_source || "后端接口"));
-  $("dataSource").textContent = source + " · 截至 " + asOf + " · 只提示不下单";
-  $("foot").textContent = "已对接 " + API + "。当前是 " + source + "，截至 " + asOf + "。观察池、买卖提示、日K/15分钟成交量和 RSI 来自规则引擎。已按提示买入写在后端，并据此计算下一交易日盈亏。系统不会下单。orders_enabled=" + String(src.orders_enabled === false ? "false" : src.orders_enabled);
+  const orders = String(src.orders_enabled === false ? "false" : src.orders_enabled);
+  if (state.loading) {
+    $("dataSource").textContent = "正在连接接口…";
+    $("foot").textContent = "正在连接行情。系统不会下单。";
+  } else if (book.kind === "sample") {
+    const asOf = src.as_of || "—";
+    $("dataSource").textContent = "样例数据，不是真实行情 · 截至 " + asOf + " · 只提示不下单";
+    $("foot").textContent = "已对接 " + API + "。当前是样例数据，截至 " + asOf + "。观察池、买卖提示、日K/15分钟成交量和 RSI 来自规则引擎。已按提示买入写在后端，并据此计算下一交易日盈亏。系统不会下单。orders_enabled=" + orders;
+  } else if (book.kind === "current") {
+    $("dataSource").textContent = "已收盘交易日 " + book.session + " · 只提示不下单";
+    $("foot").textContent = "已对接 " + API + "。本次扫描的交易日是 " + book.session + "，与最近已收盘交易日一致。这不是正在交易的实时盘面。系统不会下单。orders_enabled=" + orders;
+  } else if (book.kind === "stale") {
+    $("dataSource").textContent = "数据过期 · 不作为成功扫描 · 只提示不下单";
+    $("foot").textContent = "已对接 " + API + "。数据过期，不作为成功扫描，不展示买入提示。系统不会下单。orders_enabled=" + orders;
+  } else if (book.kind === "incomplete") {
+    $("dataSource").textContent = "数据不完整 · 不作为成功扫描 · 只提示不下单";
+    $("foot").textContent = "已对接 " + API + "。数据不完整，不作为成功扫描，不展示买入提示。系统不会下单。orders_enabled=" + orders;
+  } else {
+    $("dataSource").textContent = "正在连接接口…";
+    $("foot").textContent = "正在连接行情。系统不会下单。";
+  }
 }
 
 function renderList() {
@@ -437,7 +560,12 @@ function renderList() {
   }
   const rows = listRows();
   if (!rows.length) {
-    list.innerHTML = `<div class="empty">${state.error ? "接口暂不可用" : "暂无记录"}</div>`;
+    const hiddenBuys = state.tab === "alerts" && !bookShowsBuyPrompts()
+      && (state.alerts || []).some(a => a.alert_type === "buy" || a.alert_type === "buy_suppressed");
+    const emptyText = state.error
+      ? "接口暂不可用"
+      : (hiddenBuys ? ((assessBook().kind === "stale" ? "数据过期" : "数据不完整") + "，不展示买入提示") : "暂无记录");
+    list.innerHTML = `<div class="empty">${emptyText}</div>`;
     return;
   }
 
@@ -457,6 +585,8 @@ function renderList() {
       tag = chips.join("") || `<span class="chip">提示</span>`;
     } else if (rej) {
       tag = `<span class="chip warn">${escapeHtml(rejectionReasonText(rej))}</span>`;
+    } else if (!bookShowsBuyPrompts() && (row.buy || row.suppressed)) {
+      tag = `<span class="chip warn">${assessBook().kind === "stale" ? "数据过期" : "数据不完整"}</span>`;
     } else if (exited) {
       tag = `<span class="chip warn">已出池</span>`;
     } else {
@@ -474,8 +604,10 @@ function renderList() {
     } else {
       meta = `
         ${m ? `<span class="chip">入池 ${escapeHtml(m.entered_on)}</span>` : ""}
-        ${crossed ? `<span class="chip">15分钟金叉</span>` : `<span class="chip">等待金叉</span>`}
-        ${blocked ? `<span class="chip warn">未发买入提示</span>` : ""}
+        ${bookShowsBuyPrompts() && crossed ? `<span class="chip">15分钟金叉</span>` : ""}
+        ${bookShowsBuyPrompts() && !crossed ? `<span class="chip">等待金叉</span>` : ""}
+        ${bookShowsBuyPrompts() && blocked ? `<span class="chip warn">未发买入提示</span>` : ""}
+        ${!bookShowsBuyPrompts() ? `<span class="chip warn">不展示买入提示</span>` : ""}
       `;
     }
     return `
@@ -539,6 +671,7 @@ function renderDetail() {
   }
   $("stockSub").textContent = subParts.filter(Boolean).join(" · ");
 
+  const showBuys = bookShowsBuyPrompts();
   const checks = (ind && ind.checks) || {};
   const hiddenChecks = new Set();
   if (rejection && !member) {
@@ -567,7 +700,7 @@ function renderDetail() {
       });
     }
   }
-  if (!rejection || member) {
+  if ((!rejection || member) && showBuys) {
     const timeChip = timeChipForAlert(suppressed);
     if (timeChip) conds.push(timeChip);
     if (buy || isMarketBlocked(suppressed)) conds.push(marketChipForAlert(buy, suppressed));
@@ -589,7 +722,10 @@ function renderDetail() {
   const btnDid = $("btnDid");
   const btnClear = $("btnClearTaken");
   if (btnDid && btnClear) {
-    if (position) {
+    if (!showBuys) {
+      btnDid.hidden = true;
+      btnClear.hidden = true;
+    } else if (position) {
       btnDid.hidden = true;
       btnClear.hidden = false;
     } else {
@@ -605,10 +741,14 @@ function renderDetail() {
   } else if (exited) {
     boxes.push(`<div class="cond fail" style="display:inline-block">已出池：收盘跌破入池时的阶段低点（出池收盘 ${escapeHtml(fmtNum(member.exit_close, 3))}，阶段低点 ${escapeHtml(fmtNum(member.stage_low, 3))}）。</div>`);
   }
-  if (buy) {
+  if (!showBuys && (buy || suppressed || member)) {
+    const label = assessBook().kind === "stale" ? "数据过期" : "数据不完整";
+    boxes.push(`<div class="cond fail" style="display:inline-block">${label}，不展示买入提示。</div>`);
+  }
+  if (showBuys && buy) {
     boxes.push(`<div class="cond pass" style="display:inline-block">买入提示：池内标的在买入窗口内的 15 分钟金叉已触发（规则 ${escapeHtml(buy.rule_id)}）。这是触发当时的快照，不是当前盘面，系统不会下单。</div>`);
   }
-  if (suppressed) {
+  if (showBuys && suppressed) {
     const label = suppressed.block_label || (isTimeBlocked(suppressed) ? "被时间条件拦住" : "被市场条件拦住");
     if (isTimeBlocked(suppressed)) {
       boxes.push(`<div class="cond fail" style="display:inline-block">另有一条记录：不是没有信号，而是${escapeHtml(label)}，早盘金叉仅供观察。窗口内若金叉仍有效，会再发买入提示。</div>`);

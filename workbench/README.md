@@ -2,7 +2,9 @@
 
 Static page for the alerts-only service: `index.html`, `styles.css`, and `app.js`.
 
-The loaded book is not live trading. Treat `as_of` from the scan response as the session date. The system only alerts and never places an order.
+The loaded book is not live trading. The system only alerts and never places an order.
+
+`as_of` is the loaded session. The page does not call it 上一交易日. A scan is shown as the latest closed trading day only when the backend reports all of these, on `GET /api/health` or `GET /api/regime` (top level or under `session`): `stock_as_of`, `index_as_of`, `average_as_of`, `dates_agree: true`, and `latest_closed_trading_day`. The three dates must be the same, that date must equal `latest_closed_trading_day`, and `GET /api/charts/000001.SH/daily` must contain bars. The page does not pick the newest stock or index bar itself. If those fields are missing, the dates disagree, or the index series is empty, the page shows 数据不完整 and hides buy prompts. If the shared date is earlier than `latest_closed_trading_day`, it shows 数据过期 and hides buy prompts.
 
 ## Fresh session
 
@@ -14,7 +16,7 @@ curl -s -X POST http://127.0.0.1:8741/api/scan \
   -d '{"refresh": true}'
 ```
 
-Use the returned `as_of` as the session date. Opening the page does not POST `/api/scan` for AkShare.
+The returned `as_of` is the loaded session, not by itself the latest closed trading day. Opening the page does not POST `/api/scan` for AkShare.
 
 ## Where the page calls
 
