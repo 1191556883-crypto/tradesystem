@@ -6,10 +6,12 @@ import math
 from datetime import date, datetime
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from app import __version__
+from app.api.auth import require_writer
+from app.domain.calendar import latest_closed_trading_day
 from app.domain.indicators import rsi_wilder
 from app.domain.models import (
     Alert,
@@ -23,6 +25,7 @@ from app.domain.models import (
     RuleParams,
     RuleParamsPatch,
     ScanResult,
+    ScanStatus,
 )
 from app.domain.symbols import canonical_symbol
 from app.safety import BUY_RULE_ID, OBSERVE_RULE_ID, ORDERS_ENABLED, SELL_RULE_ID
@@ -42,6 +45,12 @@ class HealthResponse(BaseModel):
     last_scan_at: str | None = None
     as_of: str | None = None
     scan_status: str | None = None
+    stock_as_of: date | None = None
+    index_as_of: date | None = None
+    average_as_of: date | None = None
+    dates_agree: bool = False
+    latest_closed_trading_day: date | None = None
+    index_daily_empty: bool = True
     pool_active: int
     alert_count: int
     warnings: list[DataWarning] = Field(default_factory=list)
@@ -52,7 +61,7 @@ class ScanRequest(BaseModel):
 
 
 class PoolResponse(BaseModel):
-    scan_status: Literal["ok", "degraded"]
+    scan_status: ScanStatus
     as_of: str | None
     count: int
     members: list[PoolMember]
@@ -60,7 +69,7 @@ class PoolResponse(BaseModel):
 
 
 class AlertResponse(BaseModel):
-    scan_status: Literal["ok", "degraded"]
+    scan_status: ScanStatus
     as_of: str | None = None
     total: int
     alerts: list[Alert]
@@ -68,7 +77,7 @@ class AlertResponse(BaseModel):
 
 
 class RejectionResponse(BaseModel):
-    scan_status: Literal["ok", "degraded"]
+    scan_status: ScanStatus
     as_of: str | None = None
     total: int
     rejections: list[EntryRejection]
@@ -79,6 +88,12 @@ class RegimeResponse(BaseModel):
     regime: RegimeSnapshot | None
     risk_on: bool = False
     detail: str
+    stock_as_of: date | None = None
+    index_as_of: date | None = None
+    average_as_of: date | None = None
+    dates_agree: bool = False
+    latest_closed_trading_day: date | None = None
+    index_daily_empty: bool = True
 
 
 class ParamsUpdateResponse(BaseModel):
@@ -145,6 +160,7 @@ def health(request: Request) -> HealthResponse:
         pool_active=0 if result is None else result.pool_active,
         alert_count=0 if result is None else result.observe_alerts + result.buy_alerts + result.sell_alerts,
         warnings=[] if result is None else result.warnings,
+        **_session_kwargs(result),
     )
 
 
@@ -153,7 +169,12 @@ def get_params(request: Request) -> RuleParams:
     return _engine(request).params
 
 
-@router.put("/api/params", response_model=ParamsUpdateResponse, tags=["params"])
+@router.put(
+    "/api/params",
+    response_model=ParamsUpdateResponse,
+    tags=["params"],
+    dependencies=[Depends(require_writer)],
+)
 def put_params(patch: RuleParamsPatch, request: Request) -> ParamsUpdateResponse:
     """Replace any provided thresholds and recompute the pool and alerts.
 
@@ -248,7 +269,12 @@ def get_taken_buys(request: Request) -> TakenBuyListResponse:
     return TakenBuyListResponse(count=len(positions), positions=positions)
 
 
-@router.post("/api/taken-buys", response_model=NextDayPnL, tags=["taken-buys"])
+@router.post(
+    "/api/taken-buys",
+    response_model=NextDayPnL,
+    tags=["taken-buys"],
+    dependencies=[Depends(require_writer)],
+)
 def post_taken_buy(body: TakenBuyRequest, request: Request) -> NextDayPnL:
     """Record that the user took a buy prompt.
 
@@ -269,7 +295,12 @@ def post_taken_buy(body: TakenBuyRequest, request: Request) -> NextDayPnL:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.delete("/api/taken-buys/{symbol}", response_model=TakenBuyListResponse, tags=["taken-buys"])
+@router.delete(
+    "/api/taken-buys/{symbol}",
+    response_model=TakenBuyListResponse,
+    tags=["taken-buys"],
+    dependencies=[Depends(require_writer)],
+)
 def delete_taken_buy(symbol: str, request: Request) -> TakenBuyListResponse:
     """Clear the recorded buy for one symbol. The next-day sell alert goes with it."""
     try:
@@ -282,7 +313,12 @@ def delete_taken_buy(symbol: str, request: Request) -> TakenBuyListResponse:
     return TakenBuyListResponse(count=len(positions), positions=positions)
 
 
-@router.post("/api/scan", response_model=ScanResult, tags=["scan"])
+@router.post(
+    "/api/scan",
+    response_model=ScanResult,
+    tags=["scan"],
+    dependencies=[Depends(require_writer)],
+)
 def post_scan(body: ScanRequest, request: Request) -> ScanResult:
     """Run the daily observe scan and the 15-minute buy scan.
 
@@ -294,11 +330,13 @@ def post_scan(body: ScanRequest, request: Request) -> ScanResult:
 @router.get("/api/regime", response_model=RegimeResponse, tags=["regime"])
 def get_regime(request: Request) -> RegimeResponse:
     result = _engine(request).result
+    fields = _session_kwargs(result)
     if result is None or result.regime is None:
         return RegimeResponse(
             regime=None,
             risk_on=False,
             detail="No scan yet. Buy alerts need both 上证综指 and the all-A average to be 好. Pool entry does not.",
+            **fields,
         )
     return RegimeResponse(
         regime=result.regime,
@@ -308,6 +346,7 @@ def get_regime(request: Request) -> RegimeResponse:
             if result.regime.risk_on
             else "At least one series is not 好, so buy alerts are suppressed. Names can still enter the observe pool. A golden cross is kept and marked blocked by the market."
         ),
+        **fields,
     )
 
 
@@ -357,6 +396,13 @@ def _chart_bars(engine: AlertEngine, symbol: str, timeframe: Literal["1d", "15m"
     dataset = engine.dataset
     if dataset is None:
         return None, []
+    # 上证综指 is stored on the dataset, not in the stock list. Looking only at
+    # instruments made GET /api/charts/000001.SH/daily an empty series.
+    if symbol == dataset.index_symbol:
+        name = "上证综指" if symbol == "000001.SH" else dataset.index_symbol
+        if timeframe == "1d":
+            return name, list(dataset.index_bars)
+        return name, list(dataset.index_intraday)
     instrument = next((item for item in dataset.instruments if item.symbol == symbol), None)
     if instrument is None:
         return None, []
@@ -439,6 +485,27 @@ def _parameter_error(exc: ValidationError) -> HTTPException:
     return HTTPException(status_code=422, detail=detail)
 
 
+def _session_kwargs(result: ScanResult | None) -> dict[str, object]:
+    """Date fields the workbench reads on health and on the regime body."""
+    if result is None:
+        return {
+            "stock_as_of": None,
+            "index_as_of": None,
+            "average_as_of": None,
+            "dates_agree": False,
+            "latest_closed_trading_day": latest_closed_trading_day(),
+            "index_daily_empty": True,
+        }
+    return {
+        "stock_as_of": result.stock_as_of,
+        "index_as_of": result.index_as_of,
+        "average_as_of": result.average_as_of,
+        "dates_agree": result.dates_agree,
+        "latest_closed_trading_day": result.latest_closed_trading_day,
+        "index_daily_empty": result.index_daily_empty,
+    }
+
+
 def _require_scan(request: Request) -> ScanResult:
     result = _engine(request).result
     if result is None:
@@ -454,6 +521,9 @@ def _require_scan(request: Request) -> ScanResult:
             warnings=[
                 DataWarning(code="not_scanned", message="Call POST /api/scan before reading the pool or alerts.")
             ],
+            dates_agree=False,
+            latest_closed_trading_day=latest_closed_trading_day(),
+            index_daily_empty=True,
             latest_day_rejections={},
             pool=[],
             alerts=[],

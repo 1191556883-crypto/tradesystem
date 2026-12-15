@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +30,9 @@ class Settings:
     akshare_retries: int = 2
     akshare_rate_limit_cooldown_seconds: float = 300.0
     akshare_spot_max_pages: int = 4
+    # Write login. Empty means writes fail closed. Kept out of repr so a log of Settings is not the secret.
+    auth_username: str = field(default="", repr=False)
+    auth_password: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -59,7 +62,14 @@ class Settings:
             akshare_retries=int(os.environ.get("AKSHARE_RETRIES", "2")),
             akshare_rate_limit_cooldown_seconds=cooldown,
             akshare_spot_max_pages=spot_pages,
+            auth_username=os.environ.get("AUTH_USERNAME", "").strip(),
+            auth_password=os.environ.get("AUTH_PASSWORD", "").strip(),
         )
+
+    @property
+    def auth_configured(self) -> bool:
+        """True only when both login values are non-empty. Writes fail closed otherwise."""
+        return bool(self.auth_username) and bool(self.auth_password)
 
     @property
     def startup_scan(self) -> bool:

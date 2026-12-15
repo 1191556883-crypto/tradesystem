@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from app.data.average_price import EQUAL_WEIGHT_DETAIL, EQUAL_WEIGHT_SOURCE, build_equal_weight
 from app.domain.buy import CarryForwardBuy, MovingAverageCross, plan_buy_signals
-from app.domain.calendar import session_close, shift_sessions
+from app.domain.calendar import latest_closed_trading_day, session_close, shanghai_now, shift_sessions
 from app.domain.models import (
     MARKET_BLOCK_LABEL,
     TIME_BLOCK_LABEL,
@@ -45,6 +45,7 @@ from app.domain.models import (
 )
 from app.domain.rally import measure_afternoon_rally
 from app.domain.sell import evaluate_taken_buy
+from app.domain.session import SessionVerdict, judge_session
 from app.domain.observe import evaluate_observe_entry
 from app.domain.pool import PoolBook, annotate_tenure
 from app.domain.regime import build_regime_snapshot, market_is_risk_on
@@ -65,6 +66,7 @@ def run_replay(
     load_intraday: IntradayLoader | None = None,
     now: datetime | None = None,
     taken_buys: list[TakenBuy] | None = None,
+    clock: datetime | None = None,
 ) -> ScanResult:
     warnings = list(dataset.warnings)
     param_snapshot = params.model_dump(mode="json")
@@ -120,7 +122,7 @@ def run_replay(
         average = build_equal_weight(stocks)
 
     if not calendar:
-        return _empty(data_source, warnings, now)
+        return _empty(data_source, warnings, now, clock)
 
     regime_cache: dict[date, RegimeSnapshot] = {}
 
@@ -295,9 +297,9 @@ def run_replay(
         if sell is not None:
             alerts[sell.id] = sell
 
-    as_of = calendar[-1]
+    calendar_end = calendar[-1]
     for spell in book.spells:
-        annotate_tenure(spell, as_of, calendar, params.pool_ttl_trading_days)
+        annotate_tenure(spell, calendar_end, calendar, params.pool_ttl_trading_days)
 
     entered = {spell.symbol for spell in book.spells}
     rejection_rows = sorted(
@@ -306,12 +308,39 @@ def run_replay(
     )
     pool = sorted(book.spells, key=lambda item: (item.entered_on, item.symbol), reverse=True)
     ordered_alerts = sorted(alerts.values(), key=lambda item: item.triggered_at, reverse=True)
+    verdict = _session_verdict(
+        stocks=stocks,
+        index_bars=index_bars,
+        average=average,
+        data_source=data_source,
+        clock=clock,
+    )
+    if verdict.kind == "incomplete":
+        warnings.append(DataWarning(code="session_incomplete", message=_incomplete_message(verdict)))
+    elif verdict.kind == "stale":
+        warnings.append(DataWarning(code="session_stale", message=_stale_message(verdict)))
+    if verdict.blocks_buys:
+        ordered_alerts = [item for item in ordered_alerts if item.alert_type != "buy"]
     active = sum(1 for item in pool if item.status == "active")
+    if any(item.code in _DEGRADED for item in warnings):
+        status = "degraded"
+    elif verdict.kind == "incomplete":
+        status = "incomplete"
+    elif verdict.kind == "stale":
+        status = "stale"
+    else:
+        status = "ok"
     return ScanResult(
         scanned_at=now or datetime.now(),
         data_source=data_source,
-        status="degraded" if any(item.code in _DEGRADED for item in warnings) else "ok",
-        as_of=as_of,
+        status=status,
+        as_of=verdict.displayed_as_of,
+        stock_as_of=verdict.stock_as_of,
+        index_as_of=verdict.index_as_of,
+        average_as_of=verdict.average_as_of,
+        dates_agree=verdict.dates_agree,
+        latest_closed_trading_day=verdict.latest_closed_trading_day,
+        index_daily_empty=verdict.index_daily_empty,
         universe_size=len(included),
         pool_active=active,
         observe_alerts=sum(1 for item in ordered_alerts if item.alert_type == "observe"),
@@ -321,7 +350,7 @@ def run_replay(
         warnings=warnings,
         latest_day_rejections=dict(rejections),
         rejections=rejection_rows,
-        regime=regime_on(as_of),
+        regime=regime_on(calendar_end),
         pool=pool,
         alerts=ordered_alerts,
         positions=positions,
@@ -672,7 +701,85 @@ def _intraday_snapshot(bar: IntradayBar) -> BarSnapshot:
     )
 
 
-def _empty(data_source: str, warnings: list[DataWarning], now: datetime | None) -> ScanResult:
+def _last_date(bars: list[DailyBar]) -> date | None:
+    if not bars:
+        return None
+    return max(bar.trade_date for bar in bars)
+
+
+def _common_last_date(instruments: list[Instrument]) -> date | None:
+    """The one date every stock ends on. Differing last bars are not a trading day."""
+    if not instruments:
+        return None
+    lasts: set[date] = set()
+    for instrument in instruments:
+        last = _last_date(instrument.daily)
+        if last is None:
+            return None
+        lasts.add(last)
+        if len(lasts) > 1:
+            return None
+    return next(iter(lasts))
+
+
+def _exchange_clock(data_source: str, clock: datetime | None) -> datetime | None:
+    """Clock for a live scan. Sample data is not an exchange session.
+
+    A memory replay of the V1 rules is judged against the exchange only when
+    the caller passes ``clock``. AkShare always is. The sample book stays on
+    its own dates so the bundled cases still show their buy alerts.
+    """
+    if data_source == "sample":
+        return None
+    if clock is not None:
+        return clock
+    if data_source == "akshare":
+        return shanghai_now()
+    return None
+
+
+def _session_verdict(
+    *,
+    stocks: list[Instrument],
+    index_bars: list[DailyBar],
+    average: AveragePriceSeries | None,
+    data_source: str,
+    clock: datetime | None,
+) -> SessionVerdict:
+    exchange_clock = _exchange_clock(data_source, clock)
+    return judge_session(
+        stock_as_of=_common_last_date(stocks),
+        index_as_of=_last_date(index_bars),
+        average_as_of=None if average is None else _last_date(average.bars),
+        index_daily_empty=not index_bars,
+        latest_closed_trading_day=latest_closed_trading_day(exchange_clock),
+        enforce_exchange_clock=exchange_clock is not None,
+    )
+
+
+def _iso(day: date | None) -> str:
+    return "missing" if day is None else day.isoformat()
+
+
+def _incomplete_message(verdict: SessionVerdict) -> str:
+    empty = " The 上证综指 daily series is empty." if verdict.index_daily_empty else ""
+    return (
+        "Stock, 上证综指, and average-price dates are not one session "
+        f"(stocks={_iso(verdict.stock_as_of)}, index={_iso(verdict.index_as_of)}, "
+        f"average={_iso(verdict.average_as_of)}).{empty} "
+        "This scan is incomplete. No buy alert was emitted."
+    )
+
+
+def _stale_message(verdict: SessionVerdict) -> str:
+    return (
+        f"Stock, 上证综指, and average-price dates agree on {_iso(verdict.stock_as_of)}, "
+        f"which is earlier than the latest closed trading day {_iso(verdict.latest_closed_trading_day)}. "
+        "This scan is stale. No buy alert was emitted."
+    )
+
+
+def _empty(data_source: str, warnings: list[DataWarning], now: datetime | None, clock: datetime | None) -> ScanResult:
     if not any(item.code == "universe_unavailable" for item in warnings):
         warnings.append(
             DataWarning(
@@ -685,6 +792,9 @@ def _empty(data_source: str, warnings: list[DataWarning], now: datetime | None) 
         data_source=data_source,
         status="degraded",
         as_of=None,
+        dates_agree=False,
+        latest_closed_trading_day=latest_closed_trading_day(clock),
+        index_daily_empty=True,
         universe_size=0,
         pool_active=0,
         observe_alerts=0,

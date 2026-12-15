@@ -12,8 +12,29 @@ from app.main import create_app
 from app.safety import ORDERS_ENABLED
 from app.services.replay import run_replay
 from app.settings import Settings
+from tests.helpers import auth_headers
 
 SESSION = "2026-12-04"
+
+
+def _assert_loaded_session(result, session: date) -> None:
+    """A loaded book keeps its shared session. It is ok only when that day is the latest close."""
+    assert result.dates_agree is True
+    assert result.stock_as_of == session
+    assert result.index_as_of == session
+    assert result.average_as_of == session
+    assert result.as_of == session
+    assert result.index_daily_empty is False
+    latest = result.latest_closed_trading_day
+    if session == latest:
+        assert result.status == "ok"
+    elif latest is not None and session < latest:
+        assert result.status == "stale"
+        assert result.buy_alerts == 0
+        assert not any(alert.alert_type == "buy" for alert in result.alerts)
+    else:
+        assert result.status == "incomplete"
+        assert result.buy_alerts == 0
 
 
 class _Response:
@@ -41,6 +62,8 @@ def _settings(tmp_path, **overrides) -> Settings:
         "akshare_retries": 2,
         "akshare_spot_max_pages": 4,
         "akshare_rate_limit_cooldown_seconds": 300,
+        "auth_username": "discipline",
+        "auth_password": "test-only-secret",
     }
     values.update(overrides)
     return Settings(**values)
@@ -245,8 +268,7 @@ def test_eastmoney_ranking_stops_once_the_cap_is_filled(tmp_path, calls):
     assert calls_box["spot"] == 1
     assert calls_box["tx_rank"] == 0
     assert calls_box["tx_daily"] == 0
-    assert result.status == "ok"
-    assert result.as_of == date(2026, 12, 4)
+    _assert_loaded_session(result, date(2026, 12, 4))
     assert result.universe_size >= 1
     assert not any(item.code == "provider_rate_limited" for item in result.warnings)
 
@@ -276,8 +298,7 @@ def test_rate_limit_uses_tencent_and_keeps_the_session(tmp_path, calls):
     assert calls["kline"] == 0
     assert calls["tx_rank"] == 1
     assert calls["tx_daily"] >= 1
-    assert result.status == "ok"
-    assert result.as_of == date(2026, 12, 4)
+    _assert_loaded_session(result, date(2026, 12, 4))
     assert result.universe_size >= 1
     assert any(item.code == "history_fallback" for item in result.warnings)
     assert not any(item.code == "provider_rate_limited" for item in result.warnings)
@@ -305,8 +326,7 @@ def test_cached_book_is_reused_when_the_live_list_is_blocked(tmp_path, calls):
     assert calls["tx_rank"] == 0
     assert calls["tx_daily"] == 0
     assert calls["tx_index"] == 0
-    assert result.status == "ok"
-    assert result.as_of == date(2026, 12, 4)
+    _assert_loaded_session(result, date(2026, 12, 4))
     assert any(item.code == "universe_from_cache" for item in result.warnings)
 
 
@@ -324,7 +344,7 @@ def test_rate_limit_without_cache_is_not_an_empty_market(tmp_path, calls):
     settings = _settings(tmp_path)
     provider = AkshareProvider(settings)
     app = create_app(settings=settings, provider=provider)
-    with TestClient(app) as client:
+    with TestClient(app, headers=auth_headers()) as client:
         scan = client.post("/api/scan", json={"refresh": True})
         body = scan.json()
         assert body["status"] == "degraded"
@@ -375,7 +395,11 @@ def test_replay_stays_degraded_when_only_the_index_loaded():
     result = run_replay(dataset, RuleParams(), data_source="akshare", load_intraday=lambda _symbols: {})
     assert result.status == "degraded"
     assert result.pool == []
-    assert result.as_of == date(2026, 12, 4)
+    assert result.as_of is None
+    assert result.dates_agree is False
+    assert result.index_as_of == date(2026, 12, 4)
+    assert result.stock_as_of is None
+    assert result.buy_alerts == 0
     assert any(item.code == "provider_rate_limited" for item in result.warnings)
 
 

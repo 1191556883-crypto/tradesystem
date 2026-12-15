@@ -14,6 +14,7 @@ AveragePriceMode = Literal["equal_weight_proxy", "symbol"]
 PoolStatus = Literal["active", "expired", "exited_stage_low"]
 AlertType = Literal["observe", "buy", "buy_suppressed", "sell"]
 NextPriceSource = Literal["intraday_close", "daily_close"]
+ScanStatus = Literal["ok", "degraded", "incomplete", "stale"]
 
 # Shown on a golden cross that was not emitted because a market series was not 好.
 MARKET_BLOCK_LABEL = "被市场条件拦住"
@@ -496,8 +497,15 @@ class ScanResult(BaseModel):
 
     scanned_at: datetime
     data_source: str
-    status: Literal["ok", "degraded"]
+    status: ScanStatus
     as_of: date | None = None
+    # The three session dates the workbench reads. as_of is the shared date, or null when they differ.
+    stock_as_of: date | None = None
+    index_as_of: date | None = None
+    average_as_of: date | None = None
+    dates_agree: bool = False
+    latest_closed_trading_day: date | None = None
+    index_daily_empty: bool = True
     universe_size: int
     pool_active: int
     observe_alerts: int

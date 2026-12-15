@@ -11,7 +11,8 @@ from app.domain.models import AveragePriceSeries, Instrument, MarketDataset, Rul
 from app.main import create_app
 from app.safety import ORDERS_ENABLED
 from app.services.replay import run_replay
-from app.settings import Settings
+from tests.helpers import auth_headers
+from tests.test_api import _settings
 
 
 def _dataset(extra_price: float | None):
@@ -133,14 +134,8 @@ def test_sell_ratio_is_adjustable_and_daily_close_is_the_fallback():
 
 def test_taken_buy_api_records_clears_and_exposes_next_day_pnl(tmp_path):
     assert ORDERS_ENABLED is False
-    settings = Settings(
-        data_source="sample",
-        state_path=tmp_path / "state.json",
-        cache_dir=tmp_path / "cache",
-        scan_on_startup=False,
-    )
-    app = create_app(settings=settings, provider=SampleProvider())
-    with TestClient(app) as client:
+    app = create_app(settings=_settings(tmp_path), provider=SampleProvider())
+    with TestClient(app, headers=auth_headers()) as client:
         assert client.get("/api/taken-buys").json() == {"count": 0, "positions": []}
         scan = client.post("/api/scan", json={"refresh": False})
         assert scan.status_code == 200
@@ -200,14 +195,8 @@ def test_taken_buy_api_records_clears_and_exposes_next_day_pnl(tmp_path):
 
 
 def test_api_window_is_adjustable_and_rejects_an_inverted_range(tmp_path):
-    settings = Settings(
-        data_source="sample",
-        state_path=tmp_path / "state.json",
-        cache_dir=tmp_path / "cache",
-        scan_on_startup=False,
-    )
-    app = create_app(settings=settings, provider=SampleProvider())
-    with TestClient(app) as client:
+    app = create_app(settings=_settings(tmp_path), provider=SampleProvider())
+    with TestClient(app, headers=auth_headers()) as client:
         assert client.post("/api/scan", json={}).json()["buy_alerts"] == 3
         narrowed = client.put(
             "/api/params",

@@ -7,5 +7,6 @@ venv/
 data/state.json
 data/taken_buys.json
 data/cache/
+.env
 *.egg-info/
 .DS_Store

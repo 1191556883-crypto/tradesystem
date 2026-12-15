@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import date
 
 from app.domain.models import (
@@ -33,6 +34,18 @@ def bare_market(day: date | None = None) -> MarketSnapshot:
     day = day or date(2024, 1, 2)
     bar = BarSnapshot(trade_date=day, open=1, high=1, low=1, close=1, volume=1, amount=1)
     return MarketSnapshot(timeframe="1d", trigger_bar=bar, indicators={}, kline_context=[bar])
+
+
+TEST_AUTH_USERNAME = "discipline"
+TEST_AUTH_PASSWORD = "test-only-secret"
+
+
+def auth_headers(
+    username: str = TEST_AUTH_USERNAME,
+    password: str = TEST_AUTH_PASSWORD,
+) -> dict[str, str]:
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
 
 
 def make_member(

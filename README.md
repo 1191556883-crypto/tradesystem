@@ -67,44 +67,71 @@ curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
 | `AKSHARE_RETRIES` | `2` | Extra attempts after a transient failure. A detected Eastmoney ban is not retried |
 | `AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS` | `300` | After a push2 ban, skip further Eastmoney quote calls for this many seconds |
 | `AKSHARE_SPOT_MAX_PAGES` | `4` | Maximum ranking pages requested for the A-share list. The walk stops earlier once `MAX_SYMBOLS` eligible names are in hand |
+| `AUTH_USERNAME` | unset | Login name for write requests. Both this and `AUTH_PASSWORD` must be non-empty or every write returns 401 |
+| `AUTH_PASSWORD` | unset | Login secret for write requests. Never commit it, and do not print it in logs or responses. A blank value fails closed |
 
-Rule thresholds are not environment variables. Read them with `GET /api/params` and change them with `PUT /api/params`. A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
+Rule thresholds are not environment variables. Read them with `GET /api/params` (no login) and change them with `PUT /api/params` (login required). A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
 
-`rsi_threshold` must be greater than 0. `0` and any negative value are rejected. `buy_slow_period` must be greater than `buy_fast_period` (both 5 is rejected). `buy_window_start` must be earlier than `buy_window_end`. Any of these is HTTP 422 with a validation message, not a 500, and the stored parameters stay as they were.
+### Login
+
+Writes are closed unless both `AUTH_USERNAME` and `AUTH_PASSWORD` are set in the environment. A missing or blank secret rejects the call with HTTP 401 and does not save parameters, run a scan, or record a taken buy. GET routes stay open so a workbench can read the book.
+
+The client sends HTTP Basic authentication. The token is the UTF-8 bytes of `username:password`, base64-encoded:
+
+```
+Authorization: Basic base64(utf-8(AUTH_USERNAME + ":" + AUTH_PASSWORD))
+```
+
+These routes require that header:
+
+| Method | Path |
+| --- | --- |
+| `PUT` | `/api/params` |
+| `POST` | `/api/scan` |
+| `POST` | `/api/taken-buys` |
+| `DELETE` | `/api/taken-buys/{symbol}` |
+
+A wrong password is the same 401 as a missing header. The body is `{"detail":"Unauthorized"}`. The secret is not echoed. `orders_enabled` stays `false`; login does not add a broker or an order route.
 
 ```bash
 curl -s http://127.0.0.1:8741/api/params
 curl -s -X PUT http://127.0.0.1:8741/api/params \
+  -H "Authorization: Basic $(printf '%s' "$AUTH_USERNAME:$AUTH_PASSWORD" | base64)" \
   -H 'content-type: application/json' \
   -d '{"volume_multiplier": 2.0}'
 curl -s -X POST http://127.0.0.1:8741/api/scan \
+  -H "Authorization: Basic $(printf '%s' "$AUTH_USERNAME:$AUTH_PASSWORD" | base64)" \
   -H 'content-type: application/json' \
   -d '{"refresh": true}'
 ```
 
-`refresh: true` bypasses the AkShare disk cache. Sample data ignores it and rebuilds the same book.
+Keep the secret in the environment. Do not paste it into the shell history as a literal, and do not commit a `.env` file.
+
+`rsi_threshold` must be greater than 0. `0` and any negative value are rejected. `buy_slow_period` must be greater than `buy_fast_period` (both 5 is rejected). `buy_window_start` must be earlier than `buy_window_end`. Any of these is HTTP 422 with a validation message, not a 500, and the stored parameters stay as they were. An unauthenticated PUT is HTTP 401, and the stored parameters stay as they were.
+
+`refresh: true` bypasses the AkShare disk cache. Sample data ignores it and rebuilds the same book. The scan call itself requires the login header above.
 
 Every numeric threshold below is a field on that parameter object. The comparisons themselves are the V1 rules and do not change when you edit the numbers.
 
 ## API
 
-CORS is open so a separate workbench can call this from another origin. Nothing here requires a login.
+CORS is open so a separate workbench can call this from another origin. Reads do not require a login. The four write routes in the login section do.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health`, `/api/health` | Process up, `orders_enabled: false`, last scan counts |
 | `GET` | `/api/params` | Current rule parameters, including `tech_etfs` |
-| `PUT` | `/api/params` | Partial update, then recompute |
+| `PUT` | `/api/params` | Partial update, then recompute. Requires login |
 | `GET` | `/api/pool?status=active` | Pool spells. `status` is `active`, `expired`, `exited_stage_low`, or `all` |
 | `GET` | `/api/alerts?type=observe` | Alerts. `type` is `observe`, `buy`, `buy_suppressed`, `sell`, or `all`. Optional `symbol`, `limit`, `offset` |
 | `GET` | `/api/rejections` | Names that never entered the pool, with `reasons`, `summary`, and `detail`. Optional `symbol` |
 | `GET` | `/api/taken-buys` | Recorded buys with 已按提示买入 and 次日盈亏. Empty until one is recorded |
-| `POST` | `/api/taken-buys` | Record that the user took a buy. Body fields below. Does not submit an order |
-| `DELETE` | `/api/taken-buys/{symbol}` | Clear that symbol's recorded buy and its sell alert |
-| `POST` | `/api/scan` | Run the daily pass and the 15-minute pass. Body: `{"refresh": false}` |
+| `POST` | `/api/taken-buys` | Record that the user took a buy. Body fields below. Does not submit an order. Requires login |
+| `DELETE` | `/api/taken-buys/{symbol}` | Clear that symbol's recorded buy and its sell alert. Requires login |
+| `POST` | `/api/scan` | Run the daily pass and the 15-minute pass. Body: `{"refresh": false}`. Requires login |
 | `GET` | `/api/regime` | Latest reference snapshot for 上证综指 and the average price |
-| `GET` | `/api/charts/{symbol}/daily` | Daily bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
-| `GET` | `/api/charts/{symbol}/15m` | 15-minute bars for one symbol: OHLC, volume, RSI. Optional `rsi_period` |
+| `GET` | `/api/charts/{symbol}/daily` | Daily bars for one symbol: OHLC, volume, RSI. Optional `rsi_period`. `000001.SH` is the 上证综指 series, not an empty stock lookup |
+| `GET` | `/api/charts/{symbol}/15m` | 15-minute bars for one symbol: OHLC, volume, RSI. Optional `rsi_period`. `000001.SH` uses the loaded index 15-minute bars |
 
 `orders_enabled` is always `false`. OpenAPI has no order, broker, or trade path.
 
@@ -228,20 +255,46 @@ Daily stock and ETF prices default to forward adjustment (`qfq`) so a split does
 
 AkShare mode does not download every listed name. It keeps the top `MAX_SYMBOLS` eligible names by the latest 成交额, then always adds `tech_etfs`. The real 20-session turnover rule still runs after the download, so a name can clear the spot screen and still be rejected. The first live scan is slow; later scans reuse `data/cache` until you POST `{"refresh": true}` or change the universe fields. `SCAN_ON_STARTUP` stays off for `akshare` unless you set it.
 
-### Last trading session, including 2026-12-04
+### One session for stocks, 上证综指, and the average
 
-`as_of` on `POST /api/scan`, `GET /api/pool`, `GET /api/alerts`, and `GET /api/health` is the last trading session in the loaded bars. It is not the wall-clock date. When that session is before the day the workbench is open, label the book 上一交易日历史数据. After the weekend of 2026-12-06 the session is `2026-12-04`.
+A live scan is current only when the stocks, 上证综指 (`000001.SH`), and the average price end on the same date, and that date is the latest closed A-share session. The displayed day is that shared date. It is not the newer of the stock bars and the index.
 
-Leave `SCAN_ON_STARTUP` unset (it is off for AkShare) and run a scan yourself:
+`POST /api/scan`, `GET /api/health` (`/health` too), and `GET /api/regime` carry:
+
+| Field | Meaning |
+| --- | --- |
+| `stock_as_of` | The last daily bar shared by every included stock. Null when those stocks do not end on one date |
+| `index_as_of` | Last daily bar of 上证综指. Null when that series is empty |
+| `average_as_of` | Last bar of the average-price series. Null when that series is empty |
+| `dates_agree` | True only when the three dates are present and equal and the index series is not empty |
+| `latest_closed_trading_day` | The latest A-share session whose 15:00 close (Asia/Shanghai) is already in the past |
+| `index_daily_empty` | True when the 上证综指 daily series has no bars |
+
+`as_of` is the shared date when `dates_agree` is true, including when that date is stale. When the dates differ, or the index series is empty, `as_of` is null.
+
+| Scan | `status` | Buy alerts |
+| --- | --- | --- |
+| The three dates equal `latest_closed_trading_day` | `ok` (or `degraded` if the fetch itself failed) | Emitted under the V1 rules |
+| The three dates agree, and that date is earlier than `latest_closed_trading_day` | `stale` | Not emitted |
+| The dates differ, a date is missing, or the 上证综指 daily series is empty | `incomplete` | Not emitted |
+
+The clock is Asia/Shanghai. A session before 15:00 is still open, so the previous trading day is the latest closed one. Weekends are closed. The 2026 weekday holidays in 上证公告〔2025〕45号 are closed. A later year uses weekdays only, so an unlisted holiday looks earlier than the latest closed day and the scan is stale rather than current.
+
+The sample book is synthetic. Its own dates are not compared with the exchange calendar, so the bundled cases still show their buy alerts. `dates_agree` is still reported. A live `akshare` scan always uses the exchange clock.
+
+`GET /api/charts/000001.SH/daily` and `GET /api/charts/000001.SH/15m` read the loaded index series. An empty daily chart means the index series was not loaded; the scan is `incomplete` and no buy alert is emitted.
+
+Leave `SCAN_ON_STARTUP` unset (it is off for AkShare). Export `AUTH_USERNAME` and `AUTH_PASSWORD` in the environment, then run a scan yourself:
 
 ```bash
 DATA_SOURCE=akshare SCAN_ON_STARTUP=0 python -m app
 curl -s -X POST http://127.0.0.1:8741/api/scan \
+  -H "Authorization: Basic $(printf '%s' "$AUTH_USERNAME:$AUTH_PASSWORD" | base64)" \
   -H 'content-type: application/json' \
   -d '{"refresh": false}'
 ```
 
-A smaller first check is the same command with `MAX_SYMBOLS=3`. The ETF list is still added on top of that cap. Read `status`, `as_of`, and `warnings`. `as_of` should be `2026-12-04` while that session is the newest bar in the file.
+A smaller first check is the same command with `MAX_SYMBOLS=3`. The ETF list is still added on top of that cap. Read `status`, `dates_agree`, `stock_as_of`, `index_as_of`, `average_as_of`, `latest_closed_trading_day`, and `warnings`. Do not treat the newest stock bar, or the newest index bar, as the trading day by itself.
 
 ### When Eastmoney rate-limits
 
@@ -250,7 +303,7 @@ Eastmoney's push2 hosts drop the connection after a short burst. AkShare raises 
 What the scan uses instead, in order:
 
 1. The last cached list and bars under `data/cache`, including when `refresh` is true and the live call was just refused.
-2. If nothing is cached: a Tencent turnover ranking and Tencent daily bars through AkShare, and Sina 15-minute bars (not forward-adjusted) for the pool. The warning code is `history_fallback`. `status` stays `ok` when bars were loaded. `as_of` is still the session in that data.
+2. If nothing is cached: a Tencent turnover ranking and Tencent daily bars through AkShare, and Sina 15-minute bars (not forward-adjusted) for the pool. The warning code is `history_fallback`. Loaded bars are not a failed fetch. `status` is `ok` only when those bars share the latest closed trading day; an earlier shared session is `stale`, and buy alerts are not emitted.
 
 When the live call is refused and there is no cache and the fallback is empty, the scan is not an empty market:
 
@@ -268,16 +321,16 @@ What happens when data is missing:
 | Situation | Result |
 | --- | --- |
 | Spot list cannot be loaded | Scan status `degraded`, empty universe, warning `provider_unavailable`. No alerts. |
-| Eastmoney rate-limits the list, and a cache or the Tencent fallback has bars | Scan status `ok`. Warning `universe_from_cache` or `history_fallback`. `as_of` is the trading session in that data. |
+| Eastmoney rate-limits the list, and a cache or the Tencent fallback has bars | Not a failed fetch. Warning `universe_from_cache` or `history_fallback`. `status` is `ok` when the three dates equal the latest closed trading day, `stale` when they agree on an earlier day, and `incomplete` when they differ or the index series is empty. Buy alerts are emitted only for `ok`. |
 | Eastmoney rate-limits the list, and nothing cached or fallback is available | Scan status `degraded`, warning `provider_rate_limited`. `GET /api/pool` and `GET /api/alerts` repeat `scan_status` `degraded` and that warning. The empty pool is a failed fetch, not an empty market. |
 | One symbol's history call fails or returns nothing | That symbol is skipped. Warning `provider_error` or `missing_bars`. Other symbols continue. |
 | 成交额 missing on the turnover window | Warning `missing_turnover`. The name is not evaluated. Amount is not invented. |
 | History too short for the lookbacks | No entry. The last session is counted under `insufficient_history`. |
-| Index history missing | Index leg `unavailable`. Calendar falls back to loaded bars. Pool entry still runs. Buy alerts stay off. |
-| Average-price series missing | That leg is `unavailable`. Pool entry still runs. Buy alerts stay off. |
+| Index history missing | `index_daily_empty` is true, `dates_agree` is false, and `status` is `incomplete`. The calendar falls back to loaded bars. Pool entry still runs. No buy alert is emitted. `GET /api/charts/000001.SH/daily` is empty because the index series is empty. |
+| Average-price series missing | `average_as_of` is null, `dates_agree` is false, and `status` is `incomplete`. Pool entry still runs. No buy alert is emitted. |
 | No 15-minute bars for a pool name | Observe alert remains. Warning `missing_intraday`. No buy alert and no suppressed-buy record. Eastmoney's 15-minute history is a recent window, so an older cross inside a long pool spell may simply not be present. While Eastmoney is in the cooldown, the same bars are read from Sina without forward adjustment; a miss is still `missing_intraday`. |
 | No 15-minute bars for 上证综指 | The index leg of `afternoon_rally` is null. Warning `missing_index_intraday` in AkShare mode. Buy alerts are unchanged. Pool entry is unchanged. |
-| Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. |
+| Chart symbol is not in the loaded book | `GET /api/charts/...` returns an empty `bars` list. No prices are invented. `000001.SH` is the index series on the dataset, so a loaded 上证综指 chart is not empty. |
 | ST list or halt calendar call fails | Warning, and the scan still drops `ST` names and zero-volume spot rows. |
 
 ## Layout
@@ -287,7 +340,7 @@ app/domain/   indicators, universe, observe entry, pool, buy window, rally annot
 app/data/     sample book, equal-weight proxy, AkShare provider
 app/services/ replay, the parameter store, and taken-buy notes
 app/api/      HTTP routes
-tests/        rule engine, buy window, rally flag, sell reminder, pool, regime, replay, API, no-order check
+tests/        rule engine, buy window, rally flag, sell reminder, pool, regime, replay, API, login, session dates, no-order check
 ```
 
 `pytest` does not call the network. It drives the rule functions and the sample book.
