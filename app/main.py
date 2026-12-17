@@ -49,7 +49,8 @@ def create_app(
         description=(
             "Observe-pool, buy, and next-day sell alerts for a personal A-share discipline system. "
             "Buy prompts are limited to the afternoon window. This service never places orders "
-            "and does not talk to a broker."
+            "and does not talk to a broker. State-changing routes require HTTP Basic login "
+            "from AUTH_USERNAME and AUTH_PASSWORD, and fail closed when those are unset."
         ),
         lifespan=lifespan,
     )

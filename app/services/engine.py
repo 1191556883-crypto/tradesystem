@@ -16,6 +16,7 @@ from app.domain.models import (
     ScanResult,
     TakenBuy,
 )
+from app.domain.calendar import shanghai_now
 from app.domain.symbols import canonical_symbol
 from app.services.positions import load_taken_buys, save_taken_buys, taken_buys_path
 from app.services.replay import run_replay
@@ -182,11 +183,14 @@ class AlertEngine:
             data_source=self.provider.name,
             load_intraday=self.provider.load_intraday,
             taken_buys=self.taken_buys,
+            clock=shanghai_now(),
         )
         save_params(self.settings.state_path, self.params)
         logger.info(
-            "scan source=%s universe=%s pool=%s observe=%s buy=%s warnings=%s",
+            "scan source=%s status=%s as_of=%s universe=%s pool=%s observe=%s buy=%s warnings=%s",
             self.provider.name,
+            self.result.status,
+            self.result.as_of,
             self.result.universe_size,
             self.result.pool_active,
             self.result.observe_alerts,

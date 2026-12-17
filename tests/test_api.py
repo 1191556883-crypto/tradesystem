@@ -16,17 +16,25 @@ from app.domain.models import Instrument, MarketDataset, RuleParams
 from app.main import create_app
 from app.safety import ORDERS_ENABLED
 from app.settings import Settings
+from tests.helpers import TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, auth_headers
+
+
+def _settings(tmp_path, **overrides) -> Settings:
+    values = {
+        "data_source": "sample",
+        "state_path": tmp_path / "state.json",
+        "cache_dir": tmp_path / "cache",
+        "scan_on_startup": False,
+        "auth_username": TEST_AUTH_USERNAME,
+        "auth_password": TEST_AUTH_PASSWORD,
+    }
+    values.update(overrides)
+    return Settings(**values)
 
 
 def _client(tmp_path) -> TestClient:
-    settings = Settings(
-        data_source="sample",
-        state_path=tmp_path / "state.json",
-        cache_dir=tmp_path / "cache",
-        scan_on_startup=False,
-    )
-    app = create_app(settings=settings, provider=SampleProvider())
-    return TestClient(app)
+    app = create_app(settings=_settings(tmp_path), provider=SampleProvider())
+    return TestClient(app, headers=auth_headers())
 
 
 def test_health_scan_pool_alerts_and_param_recompute(tmp_path):
@@ -178,14 +186,8 @@ def test_api_keeps_a_pool_entry_and_marks_a_buy_blocked_by_a_weak_market(tmp_pat
         def load_intraday(self, symbols):
             return {instrument.symbol: intraday} if instrument.symbol in symbols else {}
 
-    settings = Settings(
-        data_source="sample",
-        state_path=tmp_path / "state.json",
-        cache_dir=tmp_path / "cache",
-        scan_on_startup=False,
-    )
-    app = create_app(settings=settings, provider=Provider())
-    with TestClient(app) as client:
+    app = create_app(settings=_settings(tmp_path), provider=Provider())
+    with TestClient(app, headers=auth_headers()) as client:
         scan = client.post("/api/scan", json={"refresh": False})
         assert scan.status_code == 200
         body = scan.json()
