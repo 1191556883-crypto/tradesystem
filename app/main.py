@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from app import __version__
 from app.api.routes import router
@@ -16,6 +18,12 @@ from app.services.engine import AlertEngine, MarketDataProvider
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
+_WORKBENCH_DIR = Path(__file__).resolve().parents[1] / "workbench"
+_WORKBENCH_FILES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "styles.css": "text/css; charset=utf-8",
+}
 
 
 def build_provider(settings: Settings) -> MarketDataProvider:
@@ -63,7 +71,36 @@ def create_app(
         allow_headers=["*"],
     )
     app.include_router(router)
+    _mount_workbench(app)
     return app
+
+
+def _mount_workbench(app: FastAPI) -> None:
+    """Serve the page from this process so one origin opens the system.
+
+    Paths are fixed names. A request cannot choose the file.
+    """
+
+    def send(name: str) -> FileResponse:
+        media_type = _WORKBENCH_FILES.get(name)
+        path = _WORKBENCH_DIR / name
+        if media_type is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="Workbench file is missing")
+        response = FileResponse(path, media_type=media_type)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    @app.get("/", include_in_schema=False)
+    def workbench_index() -> FileResponse:
+        return send("index.html")
+
+    @app.get("/app.js", include_in_schema=False)
+    def workbench_script() -> FileResponse:
+        return send("app.js")
+
+    @app.get("/styles.css", include_in_schema=False)
+    def workbench_styles() -> FileResponse:
+        return send("styles.css")
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")

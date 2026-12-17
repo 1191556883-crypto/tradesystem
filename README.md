@@ -18,7 +18,9 @@ pytest
 python -m app
 ```
 
-The service listens on `http://127.0.0.1:8741`. Interactive docs are at `http://127.0.0.1:8741/docs`.
+The service listens on `http://127.0.0.1:8741`. Open that address in a browser. The workbench and the API are the same origin. Interactive docs are at `http://127.0.0.1:8741/docs`.
+
+Reads load with no login. 重新扫描, 保存并重算, and 记下：已按提示买入 open a login on the page and send HTTP Basic. The account and password are typed there and kept in that browser session only. They are not written into the page.
 
 Sample mode scans once on startup. No restart, env flag, or parameter switch is required to see the cases below. Prices are not market history. Extra rising names are in the book only to keep the equal-weight average 好; they do not enter the pool. STAR, Beijing, ST, halted, and off-list ETF names stay out.
 
@@ -54,7 +56,7 @@ curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DATA_SOURCE` | `sample` | `sample` or `akshare` |
+| `DATA_SOURCE` | `sample` locally; `akshare` when `VERCEL` or `CURSOR_APP_ID` is set and this variable is unset | `sample` or `akshare` |
 | `HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `8741` | Bind port |
 | `SCAN_ON_STARTUP` | on for `sample`, off for `akshare` | `1` or `0` |
@@ -67,14 +69,16 @@ curl -s 'http://127.0.0.1:8741/api/pool?status=exited_stage_low'
 | `AKSHARE_RETRIES` | `2` | Extra attempts after a transient failure. A detected Eastmoney ban is not retried |
 | `AKSHARE_RATE_LIMIT_COOLDOWN_SECONDS` | `300` | After a push2 ban, skip further Eastmoney quote calls for this many seconds |
 | `AKSHARE_SPOT_MAX_PAGES` | `4` | Maximum ranking pages requested for the A-share list. The walk stops earlier once `MAX_SYMBOLS` eligible names are in hand |
-| `AUTH_USERNAME` | unset | Login name for write requests. Both this and `AUTH_PASSWORD` must be non-empty or every write returns 401 |
+| `AUTH_USERNAME` | unset | Login name for write requests. A non-empty name and secret are both required, or every write returns 401 |
 | `AUTH_PASSWORD` | unset | Login secret for write requests. Never commit it, and do not print it in logs or responses. A blank value fails closed |
+| `DISCIPLINE_WRITE_USER` | unset | Alternate login name, used only when `AUTH_USERNAME` is empty |
+| `DISCIPLINE_WRITE_TOKEN` | unset | Alternate login secret, used only when `AUTH_PASSWORD` is empty. Same fail-closed rule |
 
 Rule thresholds are not environment variables. Read them with `GET /api/params` (no login) and change them with `PUT /api/params` (login required). A PUT recomputes the pool and the alerts from the cached bars. Changing the ETF list, the index symbol, or the average-price source also reloads market data (`refresh` is forced for those fields).
 
 ### Login
 
-Writes are closed unless both `AUTH_USERNAME` and `AUTH_PASSWORD` are set in the environment. A missing or blank secret rejects the call with HTTP 401 and does not save parameters, run a scan, or record a taken buy. GET routes stay open so a workbench can read the book.
+Writes are closed unless a login name and a secret are both set in the environment (`AUTH_USERNAME` and `AUTH_PASSWORD`, or `DISCIPLINE_WRITE_USER` and `DISCIPLINE_WRITE_TOKEN` when the `AUTH_` pair is empty). A missing or blank secret rejects the call with HTTP 401 and does not save parameters, run a scan, or record a taken buy. GET routes stay open so a workbench can read the book. `GET /api/session` reports whether the caller is logged in and does not change anything. With no `Authorization` header it returns `authenticated: false`.
 
 The client sends HTTP Basic authentication. The token is the UTF-8 bytes of `username:password`, base64-encoded:
 

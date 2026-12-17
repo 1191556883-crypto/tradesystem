@@ -34,6 +34,13 @@ from app.services.engine import AlertEngine
 router = APIRouter()
 
 
+class SessionResponse(BaseModel):
+    """Whether this request's login may write. The secret is not returned."""
+
+    authenticated: bool
+    configured: bool
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str
@@ -162,6 +169,21 @@ def health(request: Request) -> HealthResponse:
         warnings=[] if result is None else result.warnings,
         **_session_kwargs(result),
     )
+
+
+@router.get("/api/session", response_model=SessionResponse, tags=["meta"])
+def get_session(request: Request) -> SessionResponse:
+    """Check a write login without changing parameters, the scan, or a taken buy.
+
+    No ``Authorization`` header is a normal read: ``authenticated`` is false.
+    A header is checked with the same rule as the write routes. A missing
+    server login still fails closed when a header is sent.
+    """
+    settings = _engine(request).settings
+    if not request.headers.get("authorization"):
+        return SessionResponse(authenticated=False, configured=settings.auth_configured)
+    require_writer(request)
+    return SessionResponse(authenticated=True, configured=True)
 
 
 @router.get("/api/params", response_model=RuleParams, tags=["params"])
