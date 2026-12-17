@@ -23,7 +23,7 @@ The returned `as_of` is the loaded session, not by itself the latest closed trad
 
 ## Where the page calls
 
-The API process serves this page at `/`. The page calls that same origin. `?api=` overrides the address.
+The API process serves this page at `/`. The page calls that same origin.
 
 重新扫描, 保存并重算, and 记下：已按提示买入 send the login the person typed. The password stays in that browser session. It is not in these files. A write with no login is HTTP 401 and changes nothing.
 

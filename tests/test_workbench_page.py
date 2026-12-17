@@ -36,6 +36,8 @@ def test_root_serves_the_workbench_and_hides_secrets(tmp_path):
         assert "上一交易日" not in js
         assert "Authorization" in js
         assert "sessionStorage" in js
+        assert "location.search" not in js
+        assert 'get("api")' not in js
         assert TEST_AUTH_PASSWORD not in js
         assert "AUTH_PASSWORD" not in js
         assert "DISCIPLINE_WRITE_TOKEN" not in js

@@ -1,8 +1,4 @@
-const API = (() => {
-  const q = new URLSearchParams(location.search).get("api");
-  if (q) return q.replace(/\/$/, "");
-  return "";
-})();
+const API = "";
 const LOGIN_KEY = "discipline-write-login";
 
 const CHECK_LABELS = {
